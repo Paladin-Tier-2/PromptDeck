@@ -252,22 +252,6 @@ def valid_color(value: object) -> bool:
     return hex_color is not None
 
 
-def valid_accent(value: object) -> bool:
-    """Check an accent value for older integrations.
-
-    Parameters
-    ----------
-    value : object
-        Accent value to validate.
-
-    Returns
-    -------
-    bool
-        Result from :func:`valid_color`.
-    """
-    return valid_color(value)
-
-
 def appearance_toml(appearance: Appearance) -> str:
     """Format the appearance table shown and written by setup.
 
