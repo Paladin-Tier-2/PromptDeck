@@ -440,33 +440,14 @@ class PromptDeck(QWidget):
             Matching deck indices sorted by name and configured order.
         """
         query = self.deck_query.strip().casefold()
-        matching_indices: list[int] = []
-
-        def deck_sort_key(index: int) -> tuple[str, int]:
-            """Return a stable alphabetical sort key for one deck.
-
-            Parameters
-            ----------
-            index : int
-                Deck index inside ``self.decks``.
-
-            Returns
-            -------
-            tuple[str, int]
-                Normalized deck name followed by its configured index.
-            """
-            normalized_name = self.decks[index].name.casefold()
-            return normalized_name, index
-
-        for index, deck in enumerate(self.decks):
-            normalized_name = deck.name.casefold()
-
-            query_matches = not query or normalized_name.startswith(query)
-            if query_matches:
-                matching_indices.append(index)
-
-        matching_indices.sort(key=deck_sort_key)
-        return matching_indices
+        return sorted(
+            (
+                index
+                for index, deck in enumerate(self.decks)
+                if deck.name.casefold().startswith(query)
+            ),
+            key=lambda index: (self.decks[index].name.casefold(), index),
+        )
 
     @property
     def matching_deck_index(self) -> int | None:
