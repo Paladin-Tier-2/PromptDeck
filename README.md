@@ -18,13 +18,13 @@ PromptDeck requires Python 3.10 or newer.
 ### Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Paladin-Tier-2/PromptDeck/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Paladin-Tier-2/PromptDeck/main/install/install.sh | sh
 ```
 
 ### Windows
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/Paladin-Tier-2/PromptDeck/main/install.ps1 -OutFile install.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/Paladin-Tier-2/PromptDeck/main/install/install.ps1 -OutFile install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 

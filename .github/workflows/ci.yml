@@ -54,11 +54,11 @@ jobs:
           XDG_CONFIG_HOME="$RUNNER_TEMP/config" \
           XDG_DATA_HOME="$RUNNER_TEMP/data" \
           XDG_BIN_HOME="$RUNNER_TEMP/bin" \
-          sh ./install.sh --yes --no-service
+          sh ./install/install.sh --yes --no-service
           "$RUNNER_TEMP/bin/promptdeck" --help
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:PROMPTDECK_PACKAGE = "."
-          ./install.ps1 --yes
+          ./install/install.ps1 --yes
           & "$env:LOCALAPPDATA\PromptDeck\bin\promptdeck.cmd" --help
