@@ -50,7 +50,7 @@ promptdeck service restart # Restart background service
 promptdeck service status  # Check service status
 ```
 
-See [keyboard controls](KEYBINDINGS.md) for navigation.
+See [keyboard controls](docs/KEYBINDINGS.md) for navigation.
 
 ## Your prompts (`decks.toml`)
 

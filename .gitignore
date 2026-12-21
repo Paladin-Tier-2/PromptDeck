@@ -12,7 +12,8 @@ dist/
 # Local development notes.
 /Handover/
 .playwright-mcp/
-/docs/
+/docs/*
+!/docs/KEYBINDINGS.md
 
 # Editor and operating-system files.
 .idea/
