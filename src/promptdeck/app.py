@@ -126,11 +126,7 @@ class ThemeColors:
         blue = linear(accent.blue())
         luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
 
-        selected_text_value = "#ffffff"
-        if luminance > 0.179:
-            selected_text_value = "#000000"
-
-        selected_text = QColor(selected_text_value)
+        selected_text = QColor("#000000" if luminance > 0.179 else "#ffffff")
 
         return cls(
             text=color(appearance.card_text, QPalette.WindowText),
@@ -352,8 +348,7 @@ class PromptDeck(QWidget):
             self.handle_deck_finder_key(event)
             return
 
-        slash_pressed = key == Qt.Key_Slash or event.text() == "/"
-        if slash_pressed:
+        if key == Qt.Key_Slash or event.text() == "/":
             self.open_deck_finder()
             return
 
@@ -373,23 +368,14 @@ class PromptDeck(QWidget):
             self.move_selection(-1)
             return
 
-        if key in (Qt.Key_Down, Qt.Key_J):
-            card_count = len(self.deck.cards)
-            columns, _ = self.grid_dimensions(card_count)
-            self.move_selection(columns)
-            return
-
-        if key in (Qt.Key_Up, Qt.Key_K):
-            card_count = len(self.deck.cards)
-            columns, _ = self.grid_dimensions(card_count)
-            self.move_selection(-columns)
+        if key in (Qt.Key_Down, Qt.Key_J, Qt.Key_Up, Qt.Key_K):
+            columns, _ = self.grid_dimensions(len(self.deck.cards))
+            step = columns if key in (Qt.Key_Down, Qt.Key_J) else -columns
+            self.move_selection(step)
             return
 
         if key == Qt.Key_Tab:
-            direction = 1
-            if event.modifiers() & Qt.ShiftModifier:
-                direction = -1
-
+            direction = -1 if event.modifiers() & Qt.ShiftModifier else 1
             self.switch_deck(direction)
             return
 
@@ -417,14 +403,10 @@ class PromptDeck(QWidget):
                 matching_cards.append(index)
 
         if matching_cards:
-            next_card = matching_cards[0]
-
-            for index in matching_cards:
-                if index > self.card_index:
-                    next_card = index
-                    break
-
-            self.card_index = next_card
+            self.card_index = next(
+                (index for index in matching_cards if index > self.card_index),
+                matching_cards[0],
+            )
             self.update()
             return
 
@@ -542,12 +524,8 @@ class PromptDeck(QWidget):
         if key in (Qt.Key_Up, Qt.Key_Down):
             matches = self.matching_deck_indices
             if matches:
-                delta = 1
-                if key == Qt.Key_Up:
-                    delta = -1
-
-                next_result = self.deck_result_index + delta
-                self.deck_result_index = next_result % len(matches)
+                delta = -1 if key == Qt.Key_Up else 1
+                self.deck_result_index = (self.deck_result_index + delta) % len(matches)
                 self.deck_index = matches[self.deck_result_index]
                 self.card_index = 0
                 self.update()
@@ -563,15 +541,7 @@ class PromptDeck(QWidget):
 
         blocked = Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier
         text = event.text()
-        has_blocked_modifier = bool(event.modifiers() & blocked)
-
-        if not text:
-            return
-
-        if not text.isprintable():
-            return
-
-        if has_blocked_modifier:
+        if not text or not text.isprintable() or (event.modifiers() & blocked):
             return
 
         self.deck_query += text
@@ -637,11 +607,7 @@ class PromptDeck(QWidget):
             negative moves backward.
         """
         last_card_index = len(self.deck.cards) - 1
-        requested_index = self.card_index + delta
-        next_index = min(last_card_index, requested_index)
-        next_index = max(0, next_index)
-
-        self.card_index = next_index
+        self.card_index = max(0, min(last_card_index, self.card_index + delta))
         self.status = ""
         self.update()
 
@@ -760,20 +726,14 @@ class PromptDeck(QWidget):
         painter : QPainter
             Painter used to draw on the overlay.
         """
-        requested_width = self.width() * 0.45
-        search_width = min(680.0, requested_width)
-        search_width = max(280.0, search_width)
+        search_width = min(680.0, max(280.0, self.width() * 0.45))
 
         search_left = (self.width() - search_width) / 2
         search = QRectF(search_left, 8, search_width, 34)
 
         no_match = bool(self.deck_query) and self.matching_deck_index is None
-        border = self.theme.alpha(self.theme.muted, 210)
-        border_width = 1
-
-        if no_match:
-            border = self.theme.error
-            border_width = 2
+        border = self.theme.error if no_match else self.theme.alpha(self.theme.muted, 210)
+        border_width = 2 if no_match else 1
 
         painter.setPen(QPen(border, border_width))
         painter.setBrush(self.theme.alpha(self.theme.card, 255))
@@ -781,12 +741,12 @@ class PromptDeck(QWidget):
 
         painter.setFont(QFont("Inter", 13, QFont.DemiBold))
 
-        search_text = "Find a deck..."
-        search_text_color = self.theme.alpha(self.theme.body_text, 150)
-
-        if self.deck_query:
-            search_text = self.deck_query
-            search_text_color = self.theme.text
+        search_text = self.deck_query or "Find a deck..."
+        search_text_color = (
+            self.theme.text
+            if self.deck_query
+            else self.theme.alpha(self.theme.body_text, 150)
+        )
 
         painter.setPen(search_text_color)
         search_text_rect = search.adjusted(16, 0, -16, 0)
@@ -797,9 +757,7 @@ class PromptDeck(QWidget):
             return
 
         row_height = 40.0
-        available_rows = int((self.height() - 64) / row_height)
-        max_rows = min(8, available_rows)
-        max_rows = max(1, max_rows)
+        max_rows = max(1, min(8, int((self.height() - 64) / row_height)))
         visible_matches = matches[:max_rows]
 
         panel = QRectF(
@@ -841,9 +799,7 @@ class PromptDeck(QWidget):
             painter.drawText(name_rect, Qt.AlignVCenter, deck.name)
 
             count = len(deck.cards)
-            label = f"{count} card"
-            if count != 1:
-                label += "s"
+            label = f"{count} card" if count == 1 else f"{count} cards"
 
             painter.setFont(QFont("Inter", 10, QFont.DemiBold))
             count_rect = row.adjusted(0, 0, -12, 0)
@@ -893,12 +849,8 @@ class PromptDeck(QWidget):
         tuple[int, int]
             Number of columns and rows.
         """
-        height = max(1, self.height())
-        aspect = self.width() / height
-        aspect = max(0.35, aspect)
-
-        columns = math.ceil(math.sqrt(count * aspect))
-        columns = max(1, columns)
+        aspect = max(0.35, self.width() / max(1, self.height()))
+        columns = max(1, math.ceil(math.sqrt(count * aspect)))
         rows = math.ceil(count / columns)
 
         while columns > 1 and (columns - 1) * rows >= count:
@@ -927,13 +879,8 @@ class PromptDeck(QWidget):
         scale = min(horizontal_scale, vertical_scale)
 
         pad = 22 * scale
-        title_size = int(21 * scale)
-        title_size = max(16, title_size)
-        title_size = min(29, title_size)
-
-        body_size = int(14 * scale)
-        body_size = max(12, body_size)
-        body_size = min(19, body_size)
+        title_size = max(16, min(29, int(21 * scale)))
+        body_size = max(12, min(19, int(14 * scale)))
 
         if selected:
             fill = QLinearGradient(rect.topLeft(), rect.bottomRight())
@@ -955,18 +902,13 @@ class PromptDeck(QWidget):
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(rect.adjusted(-4, -4, 4, 4), 15, 15)
 
-        border_width = 1
-        if selected:
-            border_width = 3
+        border_width = 3 if selected else 1
 
         painter.setPen(QPen(border, border_width))
         painter.setBrush(QBrush(fill))
         painter.drawRoundedRect(rect, 12, 12)
 
-        badge_number = 0
-        if index < 9:
-            badge_number = index + 1
-
+        badge_number = index + 1 if index < 9 else 0
         badge_text = str(badge_number)
         badge = QRectF(
             rect.right() - 46 * scale,
@@ -977,11 +919,8 @@ class PromptDeck(QWidget):
 
         painter.setPen(Qt.NoPen)
 
-        badge_color = self.theme.muted
-        badge_text_color = self.theme.text
-        if selected:
-            badge_color = self.theme.accent.darker(170)
-            badge_text_color = self.theme.selected_text
+        badge_color = self.theme.accent.darker(170) if selected else self.theme.muted
+        badge_text_color = self.theme.selected_text if selected else self.theme.text
 
         painter.setBrush(badge_color)
         painter.drawRoundedRect(badge, 7 * scale, 7 * scale)
@@ -1014,9 +953,7 @@ class PromptDeck(QWidget):
         body_top = 20 * scale + title_block_height + 16 * scale
         body_rect = rect.adjusted(pad, body_top, -pad, -20 * scale)
 
-        max_body_lines = 10
-        if selected:
-            max_body_lines = 12
+        max_body_lines = 12 if selected else 10
 
         body_lines = self.fit_lines(
             preview,
