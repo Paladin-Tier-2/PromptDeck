@@ -1,4 +1,4 @@
-.venv/
+.venv
 __pycache__/
 *.py[cod]
 build/
@@ -8,6 +8,7 @@ dist/
 # Local prompt collections. These can contain personal information.
 /decks.toml
 /decks/
+/personal.toml
 
 # Local development notes.
 /Handover/
@@ -19,3 +20,4 @@ dist/
 .idea/
 .vscode/
 .DS_Store
+.directory
