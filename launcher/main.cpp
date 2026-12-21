@@ -1,10 +1,9 @@
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <iostream>
-#include <optional>
 #include <poll.h>
 #include <string>
 #include <string_view>
@@ -16,28 +15,21 @@
 
 namespace {
 
-constexpr std::string_view kSocketName = "promptdeck.sock";
 constexpr std::string_view kShowRequest = "show\n";
-constexpr auto kConnectTimeout = std::chrono::milliseconds(80);
-constexpr int kExitNotFound = 127;
-constexpr int kExitExecError = 126;
-
+constexpr auto kTimeout = std::chrono::milliseconds(80);
 using Clock = std::chrono::steady_clock;
 
 class UniqueFd {
 public:
-    explicit UniqueFd(int fd = -1) : fd_(fd) {}
+    explicit UniqueFd(int fd) : fd_(fd) {}
     ~UniqueFd() {
         if (fd_ >= 0) {
             ::close(fd_);
         }
     }
-
     UniqueFd(const UniqueFd&) = delete;
     UniqueFd& operator=(const UniqueFd&) = delete;
-
     int get() const { return fd_; }
-    explicit operator bool() const { return fd_ >= 0; }
 
 private:
     int fd_;
@@ -48,77 +40,50 @@ int remaining_ms(Clock::time_point deadline) {
     if (now >= deadline) {
         return 0;
     }
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-    return static_cast<int>(ms.count()) + 1;
-}
-
-std::string resolve_socket_path() {
-    std::string runtime_dir;
-    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg != nullptr && xdg[0] != '\0') {
-        runtime_dir = xdg;
-    } else {
-        runtime_dir = "/run/user/" + std::to_string(::geteuid());
-    }
-
-    while (runtime_dir.size() > 1 && runtime_dir.back() == '/') {
-        runtime_dir.pop_back();
-    }
-
-    if (runtime_dir == "/") {
-        return "/" + std::string(kSocketName);
-    }
-    return runtime_dir + "/" + std::string(kSocketName);
+    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()) + 1;
 }
 
 bool wait_writable(int fd, Clock::time_point deadline) {
-    while (true) {
+    int rc = 0;
+    do {
         const int timeout = remaining_ms(deadline);
         if (timeout <= 0) {
             return false;
         }
-        pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        const int rc = ::poll(&pfd, 1, timeout);
-        if (rc > 0) {
-            return true;
-        }
-        if (rc == 0) {
-            return false;
-        }
-        if (errno != EINTR) {
-            return false;
-        }
-    }
+        pollfd pfd{fd, POLLOUT, 0};
+        rc = ::poll(&pfd, 1, timeout);
+    } while (rc < 0 && errno == EINTR);
+    return rc > 0;
 }
 
-bool request_existing_daemon(const std::string& path) {
+std::string socket_path() {
+    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+    const std::string dir = (xdg != nullptr && xdg[0] != '\0')
+        ? xdg
+        : "/run/user/" + std::to_string(::geteuid());
+    return dir + "/promptdeck.sock";
+}
+
+bool send_show_request(const std::string& path) {
     sockaddr_un addr{};
-    if (path.empty() || path.size() >= sizeof(addr.sun_path)) {
+    if (path.size() >= sizeof(addr.sun_path)) {
         return false;
     }
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
 
-    int raw_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (raw_fd < 0) {
+    UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    if (fd.get() < 0) {
         return false;
     }
-    UniqueFd fd(raw_fd);
 
-    const auto deadline = Clock::now() + kConnectTimeout;
+    const auto deadline = Clock::now() + kTimeout;
+    int rc = 0;
+    do {
+        rc = ::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    } while (rc < 0 && errno == EINTR && remaining_ms(deadline) > 0);
 
-    while (true) {
-        const int rc = ::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
-        if (rc == 0) {
-            break;
-        }
-        if (errno == EINTR) {
-            if (remaining_ms(deadline) <= 0) {
-                return false;
-            }
-            continue;
-        }
+    if (rc < 0) {
         if (errno != EINPROGRESS && errno != EAGAIN) {
             return false;
         }
@@ -130,102 +95,47 @@ bool request_existing_daemon(const std::string& path) {
         if (::getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &so_error, &len) < 0 || so_error != 0) {
             return false;
         }
-        break;
     }
 
     size_t sent = 0;
     while (sent < kShowRequest.size()) {
-        const char* data = kShowRequest.data() + sent;
-        const size_t remaining = kShowRequest.size() - sent;
-        const ssize_t n = ::send(fd.get(), data, remaining, MSG_NOSIGNAL);
+        const ssize_t n = ::send(fd.get(), kShowRequest.data() + sent, kShowRequest.size() - sent, MSG_NOSIGNAL);
         if (n > 0) {
             sent += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR && remaining_ms(deadline) > 0) {
             continue;
-        }
-        if (n == 0) {
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_writable(fd.get(), deadline)) {
+            continue;
+        } else {
             return false;
         }
-        if (errno == EINTR) {
-            if (remaining_ms(deadline) <= 0) {
-                return false;
-            }
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (!wait_writable(fd.get(), deadline)) {
-                return false;
-            }
-            continue;
-        }
-        return false;
-    }
-
-    return true;
-}
-
-std::optional<struct stat> stat_path(const char* path) {
-    struct stat st{};
-    if (::stat(path, &st) != 0) {
-        return std::nullopt;
-    }
-    return st;
-}
-
-bool same_file(const struct stat& a, const struct stat& b) {
-    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-}
-
-bool is_usable_cli(const std::string& path, const std::optional<struct stat>& self_stat) {
-    if (path.empty()) {
-        return false;
-    }
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) {
-        return false;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        return false;
-    }
-    if (::access(path.c_str(), X_OK) != 0) {
-        return false;
-    }
-    if (self_stat.has_value() && same_file(st, *self_stat)) {
-        return false;
     }
     return true;
 }
 
-std::string resolve_fallback_cli() {
-    const auto self_stat = stat_path("/proc/self/exe");
+bool is_executable_other(const std::string& path, bool has_self, const struct stat& self) {
+    struct stat st{};
+    return !path.empty()
+        && ::stat(path.c_str(), &st) == 0
+        && S_ISREG(st.st_mode)
+        && ::access(path.c_str(), X_OK) == 0
+        && !(has_self && st.st_dev == self.st_dev && st.st_ino == self.st_ino);
+}
 
-    if (const char* override_cli = std::getenv("PROMPTDECK_CLI");
-        override_cli != nullptr && override_cli[0] != '\0') {
-        const std::string candidate(override_cli);
-        if (is_usable_cli(candidate, self_stat)) {
-            return candidate;
-        }
-        return "";
+std::string find_fallback_cli(const char* override_cli, bool has_self, const struct stat& self) {
+    if (override_cli != nullptr && override_cli[0] != '\0') {
+        return is_executable_other(override_cli, has_self, self) ? override_cli : "";
     }
 
-    const char* path_env = std::getenv("PATH");
-    if (path_env != nullptr) {
+    if (const char* path_env = std::getenv("PATH")) {
         const std::string_view paths(path_env);
-        size_t start = 0;
-        while (start <= paths.size()) {
+        for (size_t start = 0; start <= paths.size();) {
             const size_t colon = paths.find(':', start);
-            const std::string_view entry = (colon == std::string_view::npos)
-                ? paths.substr(start)
-                : paths.substr(start, colon - start);
-
-            const std::string dir = entry.empty() ? "." : std::string(entry);
-            const std::string candidate = (dir.back() == '/')
-                ? dir + "promptdeck"
-                : dir + "/promptdeck";
-
-            if (is_usable_cli(candidate, self_stat)) {
+            const std::string_view entry = paths.substr(start, colon - start);
+            const std::string candidate = (entry.empty() ? "." : std::string(entry)) + "/promptdeck";
+            if (is_executable_other(candidate, has_self, self)) {
                 return candidate;
             }
-
             if (colon == std::string_view::npos) {
                 break;
             }
@@ -234,27 +144,25 @@ std::string resolve_fallback_cli() {
     }
 
 #ifdef PROMPTDECK_DEFAULT_CLI
-    {
-        const std::string candidate(PROMPTDECK_DEFAULT_CLI);
-        if (is_usable_cli(candidate, self_stat)) {
-            return candidate;
-        }
+    if (is_executable_other(PROMPTDECK_DEFAULT_CLI, has_self, self)) {
+        return PROMPTDECK_DEFAULT_CLI;
     }
 #endif
-
     return "";
 }
 
 int exec_fallback(int argc, char* argv[]) {
-    std::string cli = resolve_fallback_cli();
+    struct stat self{};
+    const bool has_self = ::stat("/proc/self/exe", &self) == 0;
+    const char* override_cli = std::getenv("PROMPTDECK_CLI");
+    std::string cli = find_fallback_cli(override_cli, has_self, self);
     if (cli.empty()) {
-        if (const char* override_cli = std::getenv("PROMPTDECK_CLI");
-            override_cli != nullptr && override_cli[0] != '\0') {
-            std::cerr << "promptdeck-launcher: invalid PROMPTDECK_CLI: " << override_cli << '\n';
+        if (override_cli != nullptr && override_cli[0] != '\0') {
+            std::fprintf(stderr, "promptdeck-launcher: invalid PROMPTDECK_CLI: %s\n", override_cli);
         } else {
-            std::cerr << "promptdeck-launcher: no fallback promptdeck CLI found\n";
+            std::fprintf(stderr, "promptdeck-launcher: no fallback promptdeck CLI found\n");
         }
-        return kExitNotFound;
+        return 127;
     }
 
     std::vector<char*> args;
@@ -266,15 +174,14 @@ int exec_fallback(int argc, char* argv[]) {
     args.push_back(nullptr);
 
     ::execv(cli.c_str(), args.data());
-    std::cerr << "promptdeck-launcher: failed to execute " << cli << ": "
-              << std::strerror(errno) << '\n';
-    return kExitExecError;
+    std::fprintf(stderr, "promptdeck-launcher: failed to execute %s: %s\n", cli.c_str(), std::strerror(errno));
+    return 126;
 }
 
 } // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc == 1 && request_existing_daemon(resolve_socket_path())) {
+    if (argc == 1 && send_show_request(socket_path())) {
         return 0;
     }
     return exec_fallback(argc, argv);
