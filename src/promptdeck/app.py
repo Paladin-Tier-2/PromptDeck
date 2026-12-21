@@ -163,36 +163,6 @@ class ThemeColors:
 
         return result
 
-    def lighter(self, factor: int) -> QColor:
-        """Return a lighter accent color.
-
-        Parameters
-        ----------
-        factor : int
-            Qt lightness factor, where 100 leaves the color unchanged.
-
-        Returns
-        -------
-        QColor
-            Lightened accent color.
-        """
-        return self.accent.lighter(factor)
-
-    def darker(self, factor: int) -> QColor:
-        """Return a darker accent color.
-
-        Parameters
-        ----------
-        factor : int
-            Qt darkness factor, where 100 leaves the color unchanged.
-
-        Returns
-        -------
-        QColor
-            Darkened accent color.
-        """
-        return self.accent.darker(factor)
-
 class PromptDeck(QWidget):
     """Qt widget that displays and controls the prompt deck UI."""
 
@@ -986,9 +956,9 @@ class PromptDeck(QWidget):
 
         if selected:
             fill = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            fill.setColorAt(0.0, self.theme.lighter(120))
+            fill.setColorAt(0.0, self.theme.accent.lighter(120))
             fill.setColorAt(0.52, self.theme.accent)
-            fill.setColorAt(1.0, self.theme.darker(145))
+            fill.setColorAt(1.0, self.theme.accent.darker(145))
 
             border = self.theme.selected_border
             title_color = self.theme.selected_text
@@ -1029,7 +999,7 @@ class PromptDeck(QWidget):
         badge_color = self.theme.muted
         badge_text_color = self.theme.text
         if selected:
-            badge_color = self.theme.darker(170)
+            badge_color = self.theme.accent.darker(170)
             badge_text_color = self.theme.selected_text
 
         painter.setBrush(badge_color)
