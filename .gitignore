@@ -4,19 +4,20 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+/assets/demo.mp4
 
-# Local prompt collections. These can contain personal information.
+# Local prompt collections.
 /decks.toml
 /decks/
 /personal.toml
 
-# Local development notes.
+# Notes
 /Handover/
 .playwright-mcp/
 /docs/*
 !/docs/KEYBINDINGS.md
 
-# Editor and operating-system files.
+# Editor
 .idea/
 .vscode/
 .DS_Store
