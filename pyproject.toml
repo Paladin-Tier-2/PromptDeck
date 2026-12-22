@@ -12,6 +12,7 @@ license = { file = "LICENSE" }
 authors = [{ name = "Paladin-Tier-2" }]
 dependencies = [
   "PySide6-Essentials>=6.7",
+  "tomlkit>=0.13",
   "tomli>=2; python_version < '3.11'",
 ]
 classifiers = [
