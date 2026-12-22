@@ -299,6 +299,14 @@ class _MarkdownPlainTextEdit(QPlainTextEdit):
         if ctrl and shift and not alt and key == Qt.Key_K:
             self._delete_current_line()
             return
+        if alt and not ctrl and key in (Qt.Key_Left, Qt.Key_Right):
+            move_op = QTextCursor.WordLeft if key == Qt.Key_Left else QTextCursor.WordRight
+            mode = QTextCursor.KeepAnchor if shift else QTextCursor.MoveAnchor
+            cursor = self.textCursor()
+            cursor.movePosition(move_op, mode)
+            self.setTextCursor(cursor)
+            self.ensureCursorVisible()
+            return
         if alt and not ctrl and not shift and key == Qt.Key_Up:
             self._move_lines(-1)
             return
@@ -649,6 +657,9 @@ class CardEditorOverlay(QWidget):
             mods = event.modifiers()
             key = event.key()
             no_nav_mods = not (mods & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier))
+            if obj is self.title_edit and (mods & Qt.AltModifier) and not (mods & Qt.ControlModifier) and key in (Qt.Key_Left, Qt.Key_Right):
+                self.title_edit.cursorWordBackward(bool(mods & Qt.ShiftModifier)) if key == Qt.Key_Left else self.title_edit.cursorWordForward(bool(mods & Qt.ShiftModifier))
+                return True
             if no_nav_mods:
                 if obj in (self.title_edit, self.key_edit) and key == Qt.Key_Down:
                     self._focused_field = "body"

@@ -362,6 +362,33 @@ class CardManagementTests(unittest.TestCase):
             send_key(ed.key_edit, Qt.Key_Down)
             self.assertEqual(ed._focused_field, "body")
 
+    def test_alt_arrows_jump_by_word_in_editor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            widget, _ = self.make_overlay(root)
+            widget.show()
+            widget.has_been_active = True
+
+            send_key(widget, Qt.Key_E, "e", Qt.ControlModifier)
+            ed = widget.active_modal
+            body = ed.body_edit
+            body.setPlainText("hello world again")
+            cur = body.textCursor()
+            cur.setPosition(0)
+            body.setTextCursor(cur)
+
+            send_key(body, Qt.Key_Right, "", Qt.AltModifier)
+            self.assertEqual(body.textCursor().position(), 6)
+            send_key(body, Qt.Key_Right, "", Qt.AltModifier | Qt.ShiftModifier)
+            self.assertEqual(body.textCursor().selectedText(), "world ")
+            send_key(body, Qt.Key_Left, "", Qt.AltModifier)
+            self.assertEqual(body.textCursor().position(), 6)
+
+            ed.title_edit.setText("one two three")
+            ed.title_edit.setCursorPosition(0)
+            send_key(ed.title_edit, Qt.Key_Right, "", Qt.AltModifier)
+            self.assertGreater(ed.title_edit.cursorPosition(), 0)
+
     def test_opening_modals_while_active_does_not_close_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
