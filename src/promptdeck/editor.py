@@ -24,6 +24,7 @@ _HEADING_RE = re.compile(r"^ {0,3}#{1,6}\s+.*$")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _QUOTE_RE = re.compile(r"^ {0,3}(?:>\s?)+")
 _LIST_RE = re.compile(r"^(\s*(?:[-*+]|\d+[.)])\s+)")
+_LIST_ITEM_PARTS_RE = re.compile(r"^(?P<indent>[ \t]*)(?P<marker>[-*+]|\d+[.)])(?P<sep>[ \t]+)(?P<rest>.*)$")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _BOLD_RE = re.compile(r"\*\*[^*\n]+\*\*|__[^_\n]+__")
 _ITALIC_RE = re.compile(r"(?<!\*)\*[^*\n]+\*(?!\*)|(?<!_)_[^_\n]+_(?!_)")
@@ -269,12 +270,143 @@ class _MarkdownPlainTextEdit(QPlainTextEdit):
         self.setTextCursor(restored)
         self.ensureCursorVisible()
 
-    def _insert_auto_indented_newline(self) -> bool:
+    def _delete_word(self, forward: bool) -> None:
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            move_op = QTextCursor.NextWord if forward else QTextCursor.PreviousWord
+            cursor.movePosition(move_op, QTextCursor.KeepAnchor)
+        cursor.removeSelectedText()
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+
+    def _duplicate_lines(self, down: bool) -> None:
+        doc = self.document()
+        cursor = self.textCursor()
+        start_b, end_b = self._selected_block_range(cursor)
+        anchor_block = doc.findBlock(cursor.anchor()).blockNumber()
+        anchor_col = cursor.anchor() - doc.findBlockByNumber(anchor_block).position()
+        pos_block = doc.findBlock(cursor.position()).blockNumber()
+        pos_col = cursor.position() - doc.findBlockByNumber(pos_block).position()
+
+        lines = [doc.findBlockByNumber(i).text() for i in range(start_b, end_b + 1)]
+        shift_b = len(lines) if down else 0
+        first = doc.findBlockByNumber(start_b)
+        last = doc.findBlockByNumber(end_b)
+
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        edit.setPosition(first.position())
+        edit.setPosition(last.position() + last.length() - 1, QTextCursor.KeepAnchor)
+        edit.insertText("\n".join([*lines, *lines]))
+        edit.endEditBlock()
+
+        restored = self.textCursor()
+        restored.setPosition(doc.findBlockByNumber(anchor_block + shift_b).position() + anchor_col)
+        restored.setPosition(doc.findBlockByNumber(pos_block + shift_b).position() + pos_col, QTextCursor.KeepAnchor)
+        self.setTextCursor(restored)
+        self.ensureCursorVisible()
+
+    def _insert_blank_line(self, above: bool) -> None:
+        cursor = self.textCursor()
+        block = cursor.block()
+        text = block.text()
+        indent = text[: len(text) - len(text.lstrip(" \t"))]
+
+        edit = QTextCursor(self.document())
+        edit.beginEditBlock()
+        if above:
+            edit.setPosition(block.position())
+            edit.insertText(indent + "\n")
+            edit.setPosition(block.position() + len(indent))
+        else:
+            edit.setPosition(block.position() + block.length() - 1)
+            edit.insertText("\n" + indent)
+        edit.endEditBlock()
+        self.setTextCursor(edit)
+        self.ensureCursorVisible()
+
+    def _smart_home(self, select: bool) -> None:
+        cursor = self.textCursor()
+        block = cursor.block()
+        text = block.text()
+        first_non_ws = len(text) - len(text.lstrip(" \t"))
+        col = cursor.positionInBlock()
+        target_col = 0 if col == first_non_ws else first_non_ws
+        mode = QTextCursor.KeepAnchor if select else QTextCursor.MoveAnchor
+        cursor.setPosition(block.position() + target_col, mode)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+
+    def _toggle_wrap(self, marker: str) -> None:
+        cursor = self.textCursor()
+        mlen = len(marker)
+        if not cursor.hasSelection():
+            cursor.insertText(marker + marker)
+            cursor.movePosition(QTextCursor.Left, QTextCursor.MoveAnchor, mlen)
+            self.setTextCursor(cursor)
+            return
+
+        start = cursor.selectionStart()
+        end = cursor.selectionEnd()
+        selected = cursor.selectedText()
+        doc = self.document()
+        if selected.startswith(marker) and selected.endswith(marker) and len(selected) >= mlen * 2:
+            inner = selected[mlen:-mlen]
+            cursor.insertText(inner)
+            cursor.setPosition(start)
+            cursor.setPosition(start + len(inner), QTextCursor.KeepAnchor)
+            self.setTextCursor(cursor)
+            return
+
+        # Unwrap when markers sit immediately outside the selection.
+        if start >= mlen and end + mlen <= doc.characterCount() - 1:
+            outer = QTextCursor(doc)
+            outer.setPosition(start - mlen)
+            outer.setPosition(end + mlen, QTextCursor.KeepAnchor)
+            outer_text = outer.selectedText()
+            if outer_text.startswith(marker) and outer_text.endswith(marker):
+                outer.insertText(selected)
+                outer.setPosition(start - mlen)
+                outer.setPosition(end - mlen, QTextCursor.KeepAnchor)
+                self.setTextCursor(outer)
+                return
+
+        cursor.insertText(f"{marker}{selected}{marker}")
+        cursor.setPosition(start + mlen)
+        cursor.setPosition(end + mlen, QTextCursor.KeepAnchor)
+        self.setTextCursor(cursor)
+
+    def _insert_smart_newline(self) -> bool:
         cursor = self.textCursor()
         if cursor.hasSelection():
             return False
-        text = cursor.block().text()
-        prefix = text[: cursor.positionInBlock()]
+        block = cursor.block()
+        text = block.text()
+        col = cursor.positionInBlock()
+
+        item_match = _LIST_ITEM_PARTS_RE.match(text)
+        if item_match and col >= len(item_match.group("indent")) + len(item_match.group("marker")):
+            indent = item_match.group("indent")
+            marker = item_match.group("marker")
+            sep = item_match.group("sep")
+            rest = item_match.group("rest")
+            if not rest.strip():
+                edit = QTextCursor(self.document())
+                edit.setPosition(block.position())
+                edit.setPosition(block.position() + len(text), QTextCursor.KeepAnchor)
+                edit.removeSelectedText()
+                self.setTextCursor(edit)
+                return True
+            if marker[0].isdigit():
+                next_marker = f"{int(marker[:-1]) + 1}{marker[-1]}"
+            else:
+                next_marker = marker
+            cursor.insertText(f"\n{indent}{next_marker}{sep}")
+            self.setTextCursor(cursor)
+            self.ensureCursorVisible()
+            return True
+
+        prefix = text[:col]
         indent = prefix[: len(prefix) - len(prefix.lstrip(" \t"))]
         if not indent:
             return False
@@ -299,6 +431,12 @@ class _MarkdownPlainTextEdit(QPlainTextEdit):
         if ctrl and shift and not alt and key == Qt.Key_K:
             self._delete_current_line()
             return
+        if ctrl and not alt and not shift and key in (Qt.Key_B, Qt.Key_I):
+            self._toggle_wrap("**" if key == Qt.Key_B else "*")
+            return
+        if alt and not ctrl and not shift and key in (Qt.Key_Backspace, Qt.Key_Delete):
+            self._delete_word(forward=(key == Qt.Key_Delete))
+            return
         if alt and not ctrl and key in (Qt.Key_Left, Qt.Key_Right):
             move_op = QTextCursor.WordLeft if key == Qt.Key_Left else QTextCursor.WordRight
             mode = QTextCursor.KeepAnchor if shift else QTextCursor.MoveAnchor
@@ -307,14 +445,23 @@ class _MarkdownPlainTextEdit(QPlainTextEdit):
             self.setTextCursor(cursor)
             self.ensureCursorVisible()
             return
+        if alt and not ctrl and shift and key in (Qt.Key_Up, Qt.Key_Down):
+            self._duplicate_lines(down=(key == Qt.Key_Down))
+            return
         if alt and not ctrl and not shift and key == Qt.Key_Up:
             self._move_lines(-1)
             return
         if alt and not ctrl and not shift and key == Qt.Key_Down:
             self._move_lines(1)
             return
+        if key == Qt.Key_Home and not ctrl and not alt:
+            self._smart_home(select=shift)
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter) and ctrl and not alt:
+            self._insert_blank_line(above=shift)
+            return
         if key in (Qt.Key_Return, Qt.Key_Enter) and not ctrl and not alt and not shift:
-            if self._insert_auto_indented_newline():
+            if self._insert_smart_newline():
                 return
 
         super().keyPressEvent(event)
@@ -657,9 +804,15 @@ class CardEditorOverlay(QWidget):
             mods = event.modifiers()
             key = event.key()
             no_nav_mods = not (mods & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier))
-            if obj is self.title_edit and (mods & Qt.AltModifier) and not (mods & Qt.ControlModifier) and key in (Qt.Key_Left, Qt.Key_Right):
-                self.title_edit.cursorWordBackward(bool(mods & Qt.ShiftModifier)) if key == Qt.Key_Left else self.title_edit.cursorWordForward(bool(mods & Qt.ShiftModifier))
-                return True
+            if obj is self.title_edit and (mods & Qt.AltModifier) and not (mods & Qt.ControlModifier):
+                if key in (Qt.Key_Left, Qt.Key_Right):
+                    self.title_edit.cursorWordBackward(bool(mods & Qt.ShiftModifier)) if key == Qt.Key_Left else self.title_edit.cursorWordForward(bool(mods & Qt.ShiftModifier))
+                    return True
+                if not (mods & Qt.ShiftModifier) and key in (Qt.Key_Backspace, Qt.Key_Delete):
+                    if not self.title_edit.hasSelectedText():
+                        self.title_edit.cursorWordBackward(True) if key == Qt.Key_Backspace else self.title_edit.cursorWordForward(True)
+                    self.title_edit.del_()
+                    return True
             if no_nav_mods:
                 if obj in (self.title_edit, self.key_edit) and key == Qt.Key_Down:
                     self._focused_field = "body"

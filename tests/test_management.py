@@ -389,6 +389,81 @@ class CardManagementTests(unittest.TestCase):
             send_key(ed.title_edit, Qt.Key_Right, "", Qt.AltModifier)
             self.assertGreater(ed.title_edit.cursorPosition(), 0)
 
+    def test_vscode_editor_shortcuts_and_smart_lists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            widget, _ = self.make_overlay(root)
+            widget.show()
+            widget.has_been_active = True
+
+            send_key(widget, Qt.Key_E, "e", Qt.ControlModifier)
+            ed = widget.active_modal
+            body = ed.body_edit
+
+            # Alt+Backspace and Alt+Delete delete previous/next word.
+            body.setPlainText("alpha beta gamma")
+            cur = body.textCursor()
+            cur.setPosition(11)
+            body.setTextCursor(cur)
+            send_key(body, Qt.Key_Backspace, "", Qt.AltModifier)
+            self.assertEqual(body.toPlainText(), "alpha gamma")
+            send_key(body, Qt.Key_Delete, "", Qt.AltModifier)
+            self.assertEqual(body.toPlainText(), "alpha ")
+
+            # Alt+Shift+Down duplicates line; Ctrl+Enter / Ctrl+Shift+Enter insert lines.
+            body.setPlainText("first\nsecond")
+            cur = body.textCursor()
+            cur.setPosition(0)
+            body.setTextCursor(cur)
+            send_key(body, Qt.Key_Down, "", Qt.AltModifier | Qt.ShiftModifier)
+            self.assertEqual(body.toPlainText(), "first\nfirst\nsecond")
+            send_key(body, Qt.Key_Return, "\r", Qt.ControlModifier)
+            self.assertEqual(body.toPlainText(), "first\nfirst\n\nsecond")
+            send_key(body, Qt.Key_Return, "\r", Qt.ControlModifier | Qt.ShiftModifier)
+            self.assertEqual(body.toPlainText(), "first\nfirst\n\n\nsecond")
+
+            # Smart Home toggles between first non-whitespace and column 0.
+            body.setPlainText("    indented")
+            cur = body.textCursor()
+            cur.setPosition(12)
+            body.setTextCursor(cur)
+            send_key(body, Qt.Key_Home)
+            self.assertEqual(body.textCursor().positionInBlock(), 4)
+            send_key(body, Qt.Key_Home)
+            self.assertEqual(body.textCursor().positionInBlock(), 0)
+            send_key(body, Qt.Key_Home)
+            self.assertEqual(body.textCursor().positionInBlock(), 4)
+
+            # Smart lists continue numbered/bullet items and exit on empty item.
+            body.setPlainText("1. First")
+            cur = body.textCursor()
+            cur.setPosition(len("1. First"))
+            body.setTextCursor(cur)
+            send_key(body, Qt.Key_Return, "\r")
+            self.assertEqual(body.toPlainText(), "1. First\n2. ")
+            send_key(body, Qt.Key_Return, "\r")
+            self.assertEqual(body.toPlainText(), "1. First\n")
+
+            body.setPlainText("  - item")
+            cur = body.textCursor()
+            cur.setPosition(len("  - item"))
+            body.setTextCursor(cur)
+            send_key(body, Qt.Key_Return, "\r")
+            self.assertEqual(body.toPlainText(), "  - item\n  - ")
+
+            # Ctrl+B / Ctrl+I wrap and unwrap selections cleanly.
+            body.setPlainText("hello world")
+            cur = body.textCursor()
+            cur.setPosition(6)
+            cur.setPosition(11, cur.MoveMode.KeepAnchor)
+            body.setTextCursor(cur)
+            send_key(body, Qt.Key_B, "b", Qt.ControlModifier)
+            self.assertEqual(body.toPlainText(), "hello **world**")
+            send_key(body, Qt.Key_B, "b", Qt.ControlModifier)
+            self.assertEqual(body.toPlainText(), "hello world")
+            send_key(body, Qt.Key_I, "i", Qt.ControlModifier)
+            self.assertEqual(body.toPlainText(), "hello *world*")
+
     def test_opening_modals_while_active_does_not_close_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
