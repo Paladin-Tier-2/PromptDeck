@@ -15,6 +15,7 @@ Select a card, then press `Enter` to copy its text and close the menu.
 | `Tab` | Next deck |
 | `Shift+Tab` | Previous deck |
 | `/` | Open deck search |
+| `Ctrl+K` | Show searchable keybinding reference |
 | `Ctrl+E` | Edit the selected card |
 | `Ctrl+N` | Create a card in the current deck |
 | `Ctrl+Shift+N` | Create a card populated from the clipboard |

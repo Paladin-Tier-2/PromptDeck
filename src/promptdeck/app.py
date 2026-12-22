@@ -45,6 +45,38 @@ from .storage import (
 
 IS_WINDOWS = sys.platform == "win32"
 
+KEYBINDINGS: tuple[tuple[str, str, str], ...] = (
+    ("Move between cards", "Arrows / H J K L", "Navigation"),
+    ("Select card 1–9 / 10", "1–9 / 0", "Navigation"),
+    ("Jump by shortcut or title", "A–Z", "Navigation"),
+    ("Copy selected card", "Enter / Space", "Navigation"),
+    ("Next / previous deck", "Tab / Shift+Tab", "Navigation"),
+    ("Search decks", "/", "Navigation"),
+    ("Search keybindings", "Ctrl+K", "Navigation"),
+    ("Close overlay", "Esc / Backspace", "Navigation"),
+    ("Edit selected card", "Ctrl+E", "Card management"),
+    ("New card in deck", "Ctrl+N", "Card management"),
+    ("New card from clipboard", "Ctrl+Shift+N", "Card management"),
+    ("Move card to deck", "Ctrl+M", "Card management"),
+    ("Archive selected card", "Ctrl+D", "Card management"),
+    ("Restore archived card", "Ctrl+R", "Card management"),
+    ("Undo last change", "Ctrl+Z", "Card management"),
+    ("Save card", "Ctrl+S", "Editing"),
+    ("Toggle Markdown preview", "Ctrl+P", "Editing"),
+    ("Close editor (twice if dirty)", "Esc", "Editing"),
+    ("Indent / outdent lines", "Tab / Shift+Tab", "Editing"),
+    ("Continue or exit list", "Enter", "Editing"),
+    ("Smart line start", "Home", "Editing"),
+    ("Jump / select by word", "Alt+←/→", "Editing"),
+    ("Delete previous / next word", "Alt+Backspace / Delete", "Editing"),
+    ("Delete line(s)", "Ctrl+Shift+K", "Editing"),
+    ("Move line(s)", "Alt+↑/↓", "Editing"),
+    ("Duplicate line(s)", "Alt+Shift+↑/↓", "Editing"),
+    ("Insert line below / above", "Ctrl+Enter / Ctrl+Shift+Enter", "Editing"),
+    ("Toggle bold / italic", "Ctrl+B / Ctrl+I", "Editing"),
+    ("Text undo / redo", "Ctrl+Z / Ctrl+Shift+Z", "Editing"),
+)
+
 @dataclass(frozen=True)
 class ThemeColors:
     """Colors derived from the active Qt palette and appearance settings.
@@ -581,6 +613,25 @@ class PromptDeck(QWidget):
             on_cancel=self._close_modal,
         )
 
+    def open_keybindings(self) -> None:
+        """Open the searchable keybinding reference."""
+        if self.embedded or self.deck_finder_open:
+            return
+        items = [
+            SelectorItem(str(idx), action, shortcut, group=group)
+            for idx, (action, shortcut, group) in enumerate(KEYBINDINGS)
+        ]
+        self._close_modal()
+        self.active_modal = QuickSelector(
+            self,
+            self.theme,
+            items=items,
+            placeholder="Search keybindings...",
+            on_select=lambda _: self._close_modal(),
+            on_cancel=self._close_modal,
+            max_rows=10,
+        )
+
     def undo_last_action(self) -> None:
         """Undo the most recent card management action on disk and in UI."""
         if self.embedded or self.deck_finder_open:
@@ -689,6 +740,9 @@ class PromptDeck(QWidget):
                 return
             if key == Qt.Key_Z:
                 self.undo_last_action()
+                return
+            if key == Qt.Key_K:
+                self.open_keybindings()
                 return
             return
 

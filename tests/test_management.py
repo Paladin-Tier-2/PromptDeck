@@ -464,6 +464,69 @@ class CardManagementTests(unittest.TestCase):
             send_key(body, Qt.Key_I, "i", Qt.ControlModifier)
             self.assertEqual(body.toPlainText(), "hello *world*")
 
+    def test_keybinding_reference_groups_filters_and_preserves_ctrl_k_nav(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            widget, _ = self.make_overlay(root)
+            widget.show()
+            widget.has_been_active = True
+
+            send_key(widget, Qt.Key_K, "k", Qt.ControlModifier)
+            sel = widget.active_modal
+            self.assertIsInstance(sel, QuickSelector)
+            self.assertTrue(widget.isVisible())
+            self.assertEqual(
+                {item.group for item in sel.items},
+                {"Navigation", "Card management", "Editing"},
+            )
+
+            # Ctrl+K inside the open selector moves up instead of re-opening.
+            send_key(sel, Qt.Key_J, "", Qt.ControlModifier)
+            self.assertEqual(sel.selected_index, 1)
+            send_key(sel, Qt.Key_K, "", Qt.ControlModifier)
+            self.assertIs(widget.active_modal, sel)
+            self.assertEqual(sel.selected_index, 0)
+
+            # Filtering works by action name, shortcut, and group.
+            sel.query = "archive"
+            self.assertEqual(
+                [item.label for item in sel.filtered_items()],
+                ["Archive selected card", "Restore archived card"],
+            )
+            sel.query = "ctrl+p"
+            self.assertEqual(
+                [item.label for item in sel.filtered_items()],
+                ["Toggle Markdown preview"],
+            )
+            sel.query = "editing"
+            self.assertTrue(sel.filtered_items())
+            self.assertTrue(all(item.group == "Editing" for item in sel.filtered_items()))
+
+            # Clicking a group header gap does not close or trigger an item.
+            from PySide6.QtCore import QPointF
+            from PySide6.QtGui import QMouseEvent
+
+            sel.query = ""
+            popup = sel.popup_rect()
+            header_pt = QPointF(popup.center().x(), popup.top() + 50.0 + 10.0)
+            QApplication.sendEvent(
+                sel,
+                QMouseEvent(
+                    QEvent.MouseButtonPress,
+                    header_pt,
+                    header_pt,
+                    Qt.LeftButton,
+                    Qt.LeftButton,
+                    Qt.NoModifier,
+                ),
+            )
+            self.assertIs(widget.active_modal, sel)
+
+            send_key(sel, Qt.Key_Escape)
+            self.app.processEvents()
+            self.assertIsNone(widget.active_modal)
+            self.assertTrue(widget.isVisible())
+
     def test_opening_modals_while_active_does_not_close_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
