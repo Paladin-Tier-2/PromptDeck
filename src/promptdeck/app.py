@@ -45,36 +45,55 @@ from .storage import (
 
 IS_WINDOWS = sys.platform == "win32"
 
-KEYBINDINGS: tuple[tuple[str, str, str], ...] = (
-    ("Move between cards", "Arrows / H J K L", "Navigation"),
-    ("Select card 1–9 / 10", "1–9 / 0", "Navigation"),
-    ("Jump by shortcut or title", "A–Z", "Navigation"),
-    ("Copy selected card", "Enter / Space", "Navigation"),
-    ("Next / previous deck", "Tab / Shift+Tab", "Navigation"),
-    ("Search decks", "/", "Navigation"),
-    ("Search keybindings", "Ctrl+K", "Navigation"),
-    ("Close overlay", "Esc / Backspace", "Navigation"),
-    ("Edit selected card", "Ctrl+E", "Card management"),
-    ("New card in deck", "Ctrl+N", "Card management"),
-    ("New card from clipboard", "Ctrl+Shift+N", "Card management"),
-    ("Move card to deck", "Ctrl+M", "Card management"),
-    ("Archive selected card", "Ctrl+D", "Card management"),
-    ("Restore archived card", "Ctrl+R", "Card management"),
-    ("Undo last change", "Ctrl+Z", "Card management"),
-    ("Save card", "Ctrl+S", "Editing"),
-    ("Toggle Markdown preview", "Ctrl+P", "Editing"),
-    ("Close editor (twice if dirty)", "Esc", "Editing"),
-    ("Indent / outdent lines", "Tab / Shift+Tab", "Editing"),
-    ("Continue or exit list", "Enter", "Editing"),
-    ("Smart line start", "Home", "Editing"),
-    ("Jump / select by word", "Alt+←/→", "Editing"),
-    ("Delete previous / next word", "Alt+Backspace / Delete", "Editing"),
-    ("Delete line(s)", "Ctrl+Shift+K", "Editing"),
-    ("Move line(s)", "Alt+↑/↓", "Editing"),
-    ("Duplicate line(s)", "Alt+Shift+↑/↓", "Editing"),
-    ("Insert line below / above", "Ctrl+Enter / Ctrl+Shift+Enter", "Editing"),
-    ("Toggle bold / italic", "Ctrl+B / Ctrl+I", "Editing"),
-    ("Text undo / redo", "Ctrl+Z / Ctrl+Shift+Z", "Editing"),
+KEYBINDING_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "Navigation",
+        (
+            ("Select card", "1–9 / 0"),
+            ("Navigate", "↑ ↓ ← →"),
+            ("Jump to card", "A–Z"),
+            ("Copy", "Enter"),
+            ("Switch deck", "Tab / ⇧ Tab"),
+            ("Find deck", "/"),
+            ("Close", "Esc"),
+        ),
+    ),
+    (
+        "Card management",
+        (
+            ("Edit", "Ctrl E"),
+            ("New", "Ctrl N"),
+            ("From clipboard", "Ctrl ⇧ N"),
+            ("Archive", "Ctrl D"),
+            ("Restore", "Ctrl R"),
+            ("Move", "Ctrl M"),
+            ("Undo", "Ctrl Z"),
+        ),
+    ),
+    (
+        "Editing",
+        (
+            ("Save", "Ctrl S"),
+            ("Preview", "Ctrl P"),
+            ("Delete line", "Ctrl ⇧ K"),
+            ("Move line", "Alt ↑/↓"),
+            ("Duplicate line", "Alt ⇧ ↑/↓"),
+            ("Insert below", "Ctrl Enter"),
+            ("Insert above", "Ctrl ⇧ Enter"),
+        ),
+    ),
+    (
+        "Text manipulation",
+        (
+            ("Jump word", "Alt ←/→"),
+            ("Select word", "Alt ⇧ ←/→"),
+            ("Delete word", "Alt ⌫ / Del"),
+            ("Bold", "Ctrl B"),
+            ("Italic", "Ctrl I"),
+            ("Indent", "Tab"),
+            ("Unindent", "⇧ Tab"),
+        ),
+    ),
 )
 
 @dataclass(frozen=True)
@@ -207,6 +226,133 @@ class ThemeColors:
         result.setAlpha(opacity)
 
         return result
+
+class KeybindingsOverlay(QWidget):
+    """Centered read-only two-column keyboard shortcut reference."""
+
+    def __init__(self, parent: QWidget, theme: "ThemeColors", on_close):
+        super().__init__(parent)
+        self.theme = theme
+        self.on_close = on_close
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setGeometry(parent.rect())
+        self.show()
+        self.setFocus(Qt.ShortcutFocusReason)
+
+    def _layout_metrics(self):
+        margin_x = max(24.0, self.width() * 0.05)
+        margin_y = max(24.0, self.height() * 0.06)
+        avail_w = max(480.0, min(1240.0, self.width() - margin_x * 2.0))
+        avail_h = max(360.0, self.height() - margin_y * 2.0)
+        max_rows = max(len(rows) for _, rows in KEYBINDING_GROUPS)
+
+        # Pick the largest crisp font size that fits all 2x2 groups without scrolling.
+        base_pt = min(18, max(10, int(avail_h / 34.0)))
+        while base_pt > 10:
+            action_fm = QFontMetrics(QFont("Inter", base_pt, QFont.Normal))
+            header_fm = QFontMetrics(QFont("Inter", base_pt + 1, QFont.DemiBold))
+            row_h = action_fm.height() * 1.72
+            header_h = header_fm.height() * 1.65
+            pad_y = max(20.0, base_pt * 1.7)
+            group_gap = max(18.0, base_pt * 1.5)
+            need_h = pad_y * 2.0 + 2.0 * (header_h + max_rows * row_h) + group_gap
+            if need_h <= avail_h:
+                break
+            base_pt -= 1
+
+        action_font = QFont("Inter", base_pt, QFont.Normal)
+        key_font = QFont("Inter", max(10, base_pt - 1), QFont.Normal)
+        header_font = QFont("Inter", base_pt + 1, QFont.DemiBold)
+        action_fm = QFontMetrics(action_font)
+        key_fm = QFontMetrics(key_font)
+        header_fm = QFontMetrics(header_font)
+
+        row_h = action_fm.height() * 1.72
+        header_h = header_fm.height() * 1.65
+        pad_y = max(20.0, base_pt * 1.7)
+        pad_x = max(28.0, base_pt * 2.1)
+        group_gap = max(18.0, base_pt * 1.5)
+        col_gap = max(32.0, base_pt * 2.5)
+        height = pad_y * 2.0 + 2.0 * (header_h + max_rows * row_h) + group_gap
+
+        min_col_w = 0.0
+        for title, rows in KEYBINDING_GROUPS:
+            min_col_w = max(min_col_w, header_fm.horizontalAdvance(title))
+            for action, keys in rows:
+                pair_w = action_fm.horizontalAdvance(action) + 32.0 + key_fm.horizontalAdvance(keys)
+                min_col_w = max(min_col_w, pair_w)
+        natural_w = pad_x * 2.0 + col_gap + 2.0 * min_col_w
+        width = min(avail_w, max(natural_w, min(avail_w, height * 1.62)))
+        col_w = (width - pad_x * 2.0 - col_gap) * 0.5
+
+        rect = QRectF((self.width() - width) * 0.5, (self.height() - height) * 0.5, width, height)
+        return rect, col_w, col_gap, pad_x, pad_y, group_gap, header_h, row_h, header_font, action_font, key_font
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        mods = event.modifiers()
+        if key == Qt.Key_Escape or ((mods & Qt.ControlModifier) and key == Qt.Key_K):
+            self.on_close()
+            return
+
+    def mousePressEvent(self, event) -> None:
+        rect = self._layout_metrics()[0]
+        if not rect.contains(event.position()):
+            self.on_close()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 155))
+
+        (
+            rect,
+            col_w,
+            col_gap,
+            pad_x,
+            pad_y,
+            group_gap,
+            header_h,
+            row_h,
+            header_font,
+            action_font,
+            key_font,
+        ) = self._layout_metrics()
+
+        painter.setPen(QPen(self.theme.selected_border, 1.5))
+        painter.setBrush(QColor(0, 0, 0, 255))
+        painter.drawRoundedRect(rect, 14, 14)
+
+        key_color = self.theme.alpha(self.theme.body_text, 165)
+        max_rows = max(len(rows) for _, rows in KEYBINDING_GROUPS)
+        block_h = header_h + max_rows * row_h
+
+        for idx, (title, rows) in enumerate(KEYBINDING_GROUPS):
+            col = idx % 2
+            row_group = idx // 2
+            x = rect.left() + pad_x + col * (col_w + col_gap)
+            y = rect.top() + pad_y + row_group * (block_h + group_gap)
+
+            painter.setFont(header_font)
+            painter.setPen(self.theme.selected_border)
+            painter.drawText(
+                QRectF(x, y, col_w, header_h),
+                Qt.AlignVCenter | Qt.AlignLeft,
+                title,
+            )
+
+            row_y = y + header_h
+            for action, keys in rows:
+                row_rect = QRectF(x, row_y, col_w, row_h)
+                painter.setFont(action_font)
+                painter.setPen(self.theme.text)
+                painter.drawText(row_rect, Qt.AlignVCenter | Qt.AlignLeft, action)
+
+                painter.setFont(key_font)
+                painter.setPen(key_color)
+                painter.drawText(row_rect, Qt.AlignVCenter | Qt.AlignRight, keys)
+                row_y += row_h
+
 
 class PromptDeck(QWidget):
     """Qt widget that displays and controls the prompt deck UI."""
@@ -614,23 +760,14 @@ class PromptDeck(QWidget):
         )
 
     def open_keybindings(self) -> None:
-        """Open the searchable keybinding reference."""
+        """Toggle the read-only keyboard shortcut reference."""
         if self.embedded or self.deck_finder_open:
             return
-        items = [
-            SelectorItem(str(idx), action, shortcut, group=group)
-            for idx, (action, shortcut, group) in enumerate(KEYBINDINGS)
-        ]
+        if isinstance(self.active_modal, KeybindingsOverlay):
+            self._close_modal()
+            return
         self._close_modal()
-        self.active_modal = QuickSelector(
-            self,
-            self.theme,
-            items=items,
-            placeholder="Search keybindings...",
-            on_select=lambda _: self._close_modal(),
-            on_cancel=self._close_modal,
-            max_rows=10,
-        )
+        self.active_modal = KeybindingsOverlay(self, self.theme, on_close=self._close_modal)
 
     def undo_last_action(self) -> None:
         """Undo the most recent card management action on disk and in UI."""

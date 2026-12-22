@@ -464,7 +464,11 @@ class CardManagementTests(unittest.TestCase):
             send_key(body, Qt.Key_I, "i", Qt.ControlModifier)
             self.assertEqual(body.toPlainText(), "hello *world*")
 
-    def test_keybinding_reference_groups_filters_and_preserves_ctrl_k_nav(self):
+    def test_keybinding_overlay_toggles_is_read_only_and_opaque(self):
+        from PySide6.QtCore import QPoint, QPointF
+        from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter
+        from promptdeck.app import KeybindingsOverlay
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             widget, _ = self.make_overlay(root)
@@ -472,60 +476,78 @@ class CardManagementTests(unittest.TestCase):
             widget.has_been_active = True
 
             send_key(widget, Qt.Key_K, "k", Qt.ControlModifier)
-            sel = widget.active_modal
-            self.assertIsInstance(sel, QuickSelector)
+            overlay = widget.active_modal
+            self.assertIsInstance(overlay, KeybindingsOverlay)
             self.assertTrue(widget.isVisible())
-            self.assertEqual(
-                {item.group for item in sel.items},
-                {"Navigation", "Card management", "Editing"},
-            )
 
-            # Ctrl+K inside the open selector moves up instead of re-opening.
-            send_key(sel, Qt.Key_J, "", Qt.ControlModifier)
-            self.assertEqual(sel.selected_index, 1)
-            send_key(sel, Qt.Key_K, "", Qt.ControlModifier)
-            self.assertIs(widget.active_modal, sel)
-            self.assertEqual(sel.selected_index, 0)
+            # Pure opaque black background with zero bleed-through from behind.
+            snap = QImage(overlay.size(), QImage.Format_RGB32)
+            snap.fill(QColor("#ff00ff"))
+            painter = QPainter(snap)
+            overlay.render(painter, QPoint(0, 0))
+            painter.end()
+            rect = overlay._layout_metrics()[0]
+            sample = snap.pixelColor(int(rect.center().x()), int(rect.bottom()) - 6)
+            self.assertEqual(sample.rgb(), QColor(0, 0, 0).rgb())
 
-            # Filtering works by action name, shortcut, and group.
-            sel.query = "archive"
-            self.assertEqual(
-                [item.label for item in sel.filtered_items()],
-                ["Archive selected card", "Restore archived card"],
-            )
-            sel.query = "ctrl+p"
-            self.assertEqual(
-                [item.label for item in sel.filtered_items()],
-                ["Toggle Markdown preview"],
-            )
-            sel.query = "editing"
-            self.assertTrue(sel.filtered_items())
-            self.assertTrue(all(item.group == "Editing" for item in sel.filtered_items()))
-
-            # Clicking a group header gap does not close or trigger an item.
-            from PySide6.QtCore import QPointF
-            from PySide6.QtGui import QMouseEvent
-
-            sel.query = ""
-            popup = sel.popup_rect()
-            header_pt = QPointF(popup.center().x(), popup.top() + 50.0 + 10.0)
+            # Inside cheat sheet: typing, Enter, and clicking inside do nothing.
+            send_key(overlay, Qt.Key_Return)
+            send_key(overlay, Qt.Key_A, "a")
+            send_key(overlay, Qt.Key_D, "d", Qt.ControlModifier)
+            center = rect.center()
             QApplication.sendEvent(
-                sel,
+                overlay,
                 QMouseEvent(
                     QEvent.MouseButtonPress,
-                    header_pt,
-                    header_pt,
+                    center,
+                    center,
                     Qt.LeftButton,
                     Qt.LeftButton,
                     Qt.NoModifier,
                 ),
             )
-            self.assertIs(widget.active_modal, sel)
+            self.assertIs(widget.active_modal, overlay)
+            self.assertEqual(len(widget.decks[0].cards), 2)
 
-            send_key(sel, Qt.Key_Escape)
+            # Ctrl+K toggles closed; Esc closes; clicking outside closes.
+            send_key(overlay, Qt.Key_K, "k", Qt.ControlModifier)
             self.app.processEvents()
             self.assertIsNone(widget.active_modal)
             self.assertTrue(widget.isVisible())
+
+            send_key(widget, Qt.Key_K, "k", Qt.ControlModifier)
+            overlay2 = widget.active_modal
+            send_key(overlay2, Qt.Key_Escape)
+            self.app.processEvents()
+            self.assertIsNone(widget.active_modal)
+
+            send_key(widget, Qt.Key_K, "k", Qt.ControlModifier)
+            overlay3 = widget.active_modal
+            outside = QPointF(2.0, 2.0)
+            QApplication.sendEvent(
+                overlay3,
+                QMouseEvent(
+                    QEvent.MouseButtonPress,
+                    outside,
+                    outside,
+                    Qt.LeftButton,
+                    Qt.LeftButton,
+                    Qt.NoModifier,
+                ),
+            )
+            self.app.processEvents()
+            self.assertIsNone(widget.active_modal)
+
+            # Ctrl+K inside existing QuickSelector still moves selection up.
+            send_key(widget, Qt.Key_M, "m", Qt.ControlModifier)
+            sel = widget.active_modal
+            self.assertIsInstance(sel, QuickSelector)
+            sel.items = [sel.items[0], sel.items[0]]
+            send_key(sel, Qt.Key_J, "", Qt.ControlModifier)
+            self.assertEqual(sel.selected_index, 1)
+            send_key(sel, Qt.Key_K, "", Qt.ControlModifier)
+            self.assertIs(widget.active_modal, sel)
+            self.assertEqual(sel.selected_index, 0)
 
     def test_opening_modals_while_active_does_not_close_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
