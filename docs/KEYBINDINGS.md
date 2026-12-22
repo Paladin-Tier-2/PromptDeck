@@ -15,7 +15,40 @@ Select a card, then press `Enter` to copy its text and close the menu.
 | `Tab` | Next deck |
 | `Shift+Tab` | Previous deck |
 | `/` | Open deck search |
+| `Ctrl+E` | Edit the selected card |
+| `Ctrl+N` | Create a card in the current deck |
+| `Ctrl+Shift+N` | Create a card populated from the clipboard |
+| `Ctrl+M` | Move the selected card to another deck |
+| `Ctrl+D` | Archive the selected card without confirmation |
+| `Ctrl+R` | Restore an archived card |
+| `Ctrl+Z` | Undo the last change |
 | `Esc` or `Backspace` | Close the menu without copying |
+
+## Card editor
+
+No toolbar or buttons are shown. `Tab` indents inside the body; click or press `Tab` from the title/shortcut field to move focus.
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` | Indent / outdent lines in the body |
+| `Enter` | Insert newline preserving indentation |
+| `Ctrl+Shift+K` | Delete the current line or selected lines |
+| `Alt+↑` / `Alt+↓` | Move the current line or selected lines |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Text undo / redo |
+| `Ctrl+P` | Toggle between Markdown source and rendered preview |
+| `Ctrl+S` | Save changes and return to the deck |
+| `Esc` | Close editor (press twice to discard unsaved edits) |
+
+## Selector (`Ctrl+M` / `Ctrl+R`)
+
+Type to filter entries immediately.
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` or `Ctrl+K` / `Ctrl+J` | Move between matches |
+| `Enter` | Confirm the highlighted entry |
+| `Backspace` | Delete a letter; close selector if it was already empty |
+| `Esc` | Cancel |
 
 ## Deck search
 
