@@ -1,0 +1,201 @@
+[[decks]]
+name = "Regression 1: Text & Code"
+
+[[decks.cards]]
+title = "Long Headings"
+body = '''
+# Very long top-level heading that wraps cleanly across multiple lines inside compact cards
+
+## Secondary heading that also spans more than one line without crowding body copy
+
+Body text directly beneath wrapped headings stays legible and compact.
+'''
+
+[[decks.cards]]
+title = "All Heading Levels"
+body = '''
+# Heading 1 (118%)
+## Heading 2 (110%)
+### Heading 3 (100%)
+#### Heading 4 (100%)
+##### Heading 5 (100%)
+###### Heading 6 (100%)
+Regular body paragraph for visual size comparison.
+'''
+
+[[decks.cards]]
+title = "Inline Styles"
+body = '''
+Use **bold text**, *italic text*, ***bold italic***, and ~~strikethrough~~.
+
+Combine styles with `inline_code()`, `x_1 = f(y)`, and `a < b && c > d`.
+'''
+
+[[decks.cards]]
+title = "Nested Lists"
+body = '''
+1. First ordered item
+   - Nested bullet A
+   - Nested bullet B
+     1. Deep numbered item
+     2. Second deep item
+2. Second ordered item
+   - Another bullet with `code`
+'''
+
+[[decks.cards]]
+title = "Highlighted Code"
+body = '''
+```python
+@cache
+def dispersion(k: float) -> float:
+    # parabolic band
+    return 0.5 * k ** 2
+```
+
+```sh
+export APP_ENV="prod"
+echo "$APP_ENV" # 42
+```
+'''
+
+[[decks.cards]]
+title = "Unknown Language"
+body = '''
+```brainwave_dsl
+# comment line
+let x = "raw token" + 42
+  indented_call(x, flag=true)
+```
+'''
+
+[[decks]]
+name = "Regression 2: Tables & Layout"
+
+[[decks.cards]]
+title = "Standard Table"
+body = '''
+| Symbol | Meaning | Unit |
+| --- | --- | --- |
+| k | Wavevector | m^-1 |
+| E | Energy | eV |
+| T | Temperature | K |
+'''
+
+[[decks.cards]]
+title = "Wide Table"
+body = '''
+| Parameter | Description | Default | Range | Notes | Source |
+| --- | --- | --- | --- | --- | --- |
+| alpha_coupling | Long dimensionless constant name | 0.007297 | 0..1 | Measured | CODATA |
+| superlongidentifier | UnbrokenCellValueWithoutSpaces1234567890 | 12345678 | high | Wrap check | Lab |
+'''
+
+[[decks.cards]]
+title = "Meaningful Newlines"
+body = '''
+Line one of plain prompt
+Line two must stay separate
+Line three with   spacing
+
+New paragraph starts here
+And continues on next line
+'''
+
+[[decks.cards]]
+title = "Long URLs & Hashes"
+body = '''
+https://example.org/research/solid-state/2026/supplementary/very-long-path-segment-that-must-wrap-cleanly?token=abcdef0123456789
+
+sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+
+UNBROKEN_CONSTANT_NAME_EXCEEDING_CARD_WIDTH_1234567890_ABCDEFGHIJKL
+'''
+
+[[decks.cards]]
+title = "Raw LaTeX"
+body = '''
+Inline: $x_{i} + y_{j}$, $a_1 + b_2$, and $\hat{H}\psi = E\psi$.
+
+Display:
+$$\frac{\partial \psi}{\partial t} = -\frac{i}{\hbar}\hat{H}\psi$$
+
+Delimiters: \(c_1 + c_2\) and \[ \{x \in \mathbb{R} : x > 0\} \]
+Matrix row: `a & b \\ c & d` and raw: a & b \\ c & d
+'''
+
+[[decks.cards]]
+title = "Quotes & Rules"
+body = '''
+> Primary quote line one
+> Primary quote line two
+>> Nested quote detail
+
+---
+
+After the separator comes a crisp concluding paragraph.
+'''
+
+[[decks]]
+name = "Regression 3: Edge Cases"
+
+[[decks.cards]]
+title = "Links Images HTML"
+body = '''
+See [PromptDeck docs](https://example.org/docs) for details.
+
+External image: ![diagram](https://evil.example/tracker.png)
+
+Raw HTML: <script>alert(1)</script> <img src="https://evil.example/x.png"> <b>not bold</b>
+'''
+
+[[decks.cards]]
+title = "A Very Long Card Title That Definitely Wraps Across Two Lines Here"
+body = '''
+Paragraph 1: Opening summary of a prompt card that contains far more vertical content than fits inside the visible card body rectangle.
+
+Paragraph 2: Every line rendered before the overflow point must end cleanly without slicing through the middle of glyphs.
+
+Paragraph 3: The overflow indicator should be a plain unobtrusive ellipsis rather than a floating pill or badge.
+
+Paragraph 4: Additional trailing text to guarantee overflow even on wide and tall displays across all scaling factors.
+
+Paragraph 5: Final line with **bold**, `code`, and extra words to push well past the bottom edge.
+'''
+
+[[decks.cards]]
+title = "Malformed Markdown"
+body = '''
+Unclosed **bold and *italic and ~~strike and `code
+
+| Broken | Table
+| --- |
+| missing cell
+
+```python
+def unclosed(x):
+    return x + 1
+'''
+
+[[decks.cards]]
+title = "Unicode & RTL"
+body = '''
+English, Français (résumé, naïve), 日本語 (固体物理), 한국어 (양자).
+العربية: مرحبا بكم في اختبار النص من اليمين إلى اليسار.
+עברית: שלום עולם — בדיקת טקסט דו־כיווני.
+Symbols: ħ, ∇, ψ, Σ, ∫, →, ≤, ≥, ≠.
+'''
+
+[[decks.cards]]
+title = "Short"
+body = '''
+OK.
+'''
+
+[[decks.cards]]
+title = "Escaped Punctuation"
+body = '''
+Escaped: \*not italic\* \_not underline\_ \`not code\` \#not heading \[not link\](url).
+
+Backslashes: \\single\\ and C:\Users\demo\notes.txt and regex \d+\.\d+.
+'''
