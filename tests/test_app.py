@@ -20,6 +20,20 @@ class AppTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def setUp(self):
+        self._widgets = []
+
+    def tearDown(self):
+        for widget in reversed(self._widgets):
+            widget.close()
+            widget.deleteLater()
+        self._widgets.clear()
+        self.app.processEvents()
+
+    def track(self, widget):
+        self._widgets.append(widget)
+        return widget
+
     def deck_widget(self):
         path = Path("/example/decks.toml")
         decks = [
@@ -28,7 +42,7 @@ class AppTests(unittest.TestCase):
             Deck("Microscopy", [Card("Images", "Images\n", "I")]),
             Deck("Solid Advice", [Card("Review", "Review\n", "R")]),
         ]
-        return PromptDeck(AppConfig(path, path, Appearance(), decks))
+        return self.track(PromptDeck(AppConfig(path, path, Appearance(), decks)))
 
     def press(self, widget, key, text="", modifiers=Qt.NoModifier):
         event = QKeyEvent(QEvent.KeyPress, key, modifiers, text)
@@ -61,7 +75,7 @@ class AppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "decks.toml"
             config = AppConfig(path, path, Appearance(), [Deck("Test", [Card("Copy", "clipboard text\n")])])
-            widget = PromptDeck(config, daemon=True)
+            widget = self.track(PromptDeck(config, daemon=True))
             widget.copy_selected()
             self.assertEqual(self.app.clipboard().text(), "clipboard text\n")
 
@@ -69,7 +83,7 @@ class AppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "decks.toml"
             config = AppConfig(path, path, Appearance(), [Deck("Test", [Card("Card", "Body\n")])])
-            widget = PromptDeck(config)
+            widget = self.track(PromptDeck(config))
             event = QFocusEvent(QEvent.FocusOut)
             with patch.object(widget, "close") as close:
                 widget.focusOutEvent(event)
@@ -149,7 +163,7 @@ class AppTests(unittest.TestCase):
 
     def test_setup_dialog_returns_visible_choices(self):
         source = Path("/example/decks.toml")
-        dialog = SetupDialog(source, Appearance(), True)
+        dialog = self.track(SetupDialog(source, Appearance(), True))
         choices = dialog.choices()
         self.assertEqual(choices.source, source)
         self.assertEqual(choices.appearance.selected_background, "system")
