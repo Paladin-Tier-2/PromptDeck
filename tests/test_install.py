@@ -84,6 +84,7 @@ class InstallScriptTests(unittest.TestCase):
     def run_install(self, root: Path, data_dir: Path | None = None, path_override: str | None = None):
         data = data_dir or (root / "data")
         env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
         env.update(
             {
                 "PROMPTDECK_PACKAGE": str(self.wheel),
