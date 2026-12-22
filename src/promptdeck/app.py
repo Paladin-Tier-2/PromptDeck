@@ -53,45 +53,46 @@ KEYBINDING_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("Navigate", "↑ ↓ ← →"),
             ("Jump to card", "A–Z"),
             ("Copy", "Enter"),
-            ("Switch deck", "Tab / ⇧ Tab"),
+            ("Switch deck", "Tab / ⇧+Tab"),
             ("Find deck", "/"),
+            ("Shortcuts", "Ctr+K"),
             ("Close", "Esc"),
         ),
     ),
     (
         "Card management",
         (
-            ("Edit", "Ctrl E"),
-            ("New", "Ctrl N"),
-            ("From clipboard", "Ctrl ⇧ N"),
-            ("Archive", "Ctrl D"),
-            ("Restore", "Ctrl R"),
-            ("Move", "Ctrl M"),
-            ("Undo", "Ctrl Z"),
+            ("Edit", "Ctr+E"),
+            ("New", "Ctr+N"),
+            ("From clipboard", "Ctr+⇧+N"),
+            ("Archive", "Ctr+D"),
+            ("Restore", "Ctr+R"),
+            ("Move", "Ctr+M"),
+            ("Undo", "Ctr+Z"),
         ),
     ),
     (
         "Editing",
         (
-            ("Save", "Ctrl S"),
-            ("Preview", "Ctrl P"),
-            ("Delete line", "Ctrl ⇧ K"),
-            ("Move line", "Alt ↑/↓"),
-            ("Duplicate line", "Alt ⇧ ↑/↓"),
-            ("Insert below", "Ctrl Enter"),
-            ("Insert above", "Ctrl ⇧ Enter"),
+            ("Save", "Ctr+S"),
+            ("Preview", "Ctr+P"),
+            ("Delete line", "Ctr+⇧+K"),
+            ("Move line", "Alt+↑/↓"),
+            ("Duplicate line", "Alt+⇧+↑/↓"),
+            ("Insert below", "Ctr+Enter"),
+            ("Insert above", "Ctr+⇧+Enter"),
         ),
     ),
     (
         "Text manipulation",
         (
-            ("Jump word", "Alt ←/→"),
-            ("Select word", "Alt ⇧ ←/→"),
-            ("Delete word", "Alt ⌫ / Del"),
-            ("Bold", "Ctrl B"),
-            ("Italic", "Ctrl I"),
+            ("Jump word", "Alt+←/→"),
+            ("Select word", "Alt+⇧+←/→"),
+            ("Delete word", "Alt+⌫ / Del"),
+            ("Bold", "Ctr+B"),
+            ("Italic", "Ctr+I"),
             ("Indent", "Tab"),
-            ("Unindent", "⇧ Tab"),
+            ("Unindent", "⇧+Tab"),
         ),
     ),
 )
@@ -323,7 +324,7 @@ class KeybindingsOverlay(QWidget):
         painter.setBrush(QColor(0, 0, 0, 255))
         painter.drawRoundedRect(rect, 14, 14)
 
-        key_color = self.theme.alpha(self.theme.body_text, 165)
+        key_color = self.theme.alpha(self.theme.body_text, 205)
         max_rows = max(len(rows) for _, rows in KEYBINDING_GROUPS)
         block_h = header_h + max_rows * row_h
 
