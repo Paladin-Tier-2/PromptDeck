@@ -31,9 +31,15 @@ No toolbar or buttons are shown. `Tab` indents inside the body; click or press `
 | Key | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab` | Indent / outdent lines in the body |
-| `Enter` | Insert newline preserving indentation |
+| `Enter` | Continue list items or preserve indentation (empty list item exits) |
+| `Home` | Toggle between first non-whitespace character and line start |
+| `Alt+←` / `Alt+→` | Jump by word (add `Shift` to select) |
+| `Alt+Backspace` / `Alt+Delete` | Delete previous / next word |
 | `Ctrl+Shift+K` | Delete the current line or selected lines |
 | `Alt+↑` / `Alt+↓` | Move the current line or selected lines |
+| `Alt+Shift+↑` / `Alt+Shift+↓` | Duplicate the current line or selected lines |
+| `Ctrl+Enter` / `Ctrl+Shift+Enter` | Insert blank line below / above |
+| `Ctrl+B` / `Ctrl+I` | Toggle Markdown bold / italic on selection |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Text undo / redo |
 | `Ctrl+P` | Toggle between Markdown source and rendered preview |
 | `Ctrl+S` | Save changes and return to the deck |
