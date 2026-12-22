@@ -6,9 +6,9 @@ import shutil
 import socket
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QEvent, QRectF, QSocketNotifier, Qt
+from PySide6.QtCore import QEvent, QRectF, QSocketNotifier, QTimer, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -24,7 +24,24 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .config import AppConfig, Appearance, Card, Deck, load_app_config
+from .editor import CardEditorOverlay
 from .ipc import socket_path
+from .rich_text import RichTextCache
+from .selector import QuickSelector, SelectorItem
+from .storage import (
+    ArchivedCard,
+    LoadedSources,
+    StorageError,
+    UndoEntry,
+    apply_undo,
+    archive_card,
+    create_card,
+    load_archived_cards,
+    move_card,
+    restore_archived_card,
+    save_edited_card,
+    scan_sources,
+)
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -184,7 +201,11 @@ class PromptDeck(QWidget):
         """
         super().__init__(parent)
         self.config_path = config.path
+        self.deck_source = config.deck_source
         self.decks = config.decks
+        self.sources: LoadedSources | None = None
+        self.undo_stack: list[UndoEntry] = []
+        self.active_modal: QWidget | None = None
         self.theme = ThemeColors.from_palette(
             QApplication.palette(), config.appearance
         )
@@ -200,8 +221,13 @@ class PromptDeck(QWidget):
         self.selection_visible = False
         self.has_been_active = False
         self.status = ""
+        self.status_is_error = False
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self._clear_status)
         self.server_socket = None
         self.server_notifier = None
+        self.rich_text = RichTextCache()
 
         if embedded:
             self.setFocusPolicy(Qt.NoFocus)
@@ -252,9 +278,12 @@ class PromptDeck(QWidget):
 
     def show_deck(self):
         """Reload decks, show the window, and focus it for selection."""
+        self._close_modal()
         try:
             config = load_app_config(self.config_path)
-            self.decks = config.decks
+            self.deck_source = config.deck_source
+            self.sources = scan_sources(self.deck_source)
+            self.decks = self.sources.decks
             palette = QApplication.palette()
             self.theme = ThemeColors.from_palette(
                 palette,
@@ -262,9 +291,9 @@ class PromptDeck(QWidget):
             )
             self.deck_index = 0
             self.card_index = 0
-            self.status = ""
+            self._clear_status()
         except Exception as exc:
-            self.status = f"Load failed: {exc}"
+            self._notify(f"Load failed: {exc}", error=True, timeout_ms=4500)
 
         self.deck_finder_open = False
         self.deck_query = ""
@@ -280,6 +309,296 @@ class PromptDeck(QWidget):
 
         self.selection_visible = True
         self.update()
+
+    def _clear_status(self) -> None:
+        self._status_timer.stop()
+        if self.status or self.status_is_error:
+            self.status = ""
+            self.status_is_error = False
+            self.update()
+
+    def _notify(self, message: str, error: bool = False, timeout_ms: int = 3000) -> None:
+        self.status = message
+        self.status_is_error = error
+        self._status_timer.start(timeout_ms)
+        self.update()
+
+    def _ensure_sources(self) -> LoadedSources:
+        if self.sources is None:
+            self.sources = scan_sources(self.deck_source)
+            self.decks = self.sources.decks
+            self._clamp_selection()
+        return self.sources
+
+    def _clamp_selection(self) -> None:
+        self.deck_index = max(0, min(len(self.decks) - 1, self.deck_index))
+        self.card_index = max(0, min(len(self.deck.cards) - 1, self.card_index))
+
+    def _reload_sources(self, deck_index: int | None = None, card_index: int | None = None) -> None:
+        self.sources = scan_sources(self.deck_source)
+        self.decks = self.sources.decks
+        if deck_index is not None:
+            self.deck_index = deck_index
+        if card_index is not None:
+            self.card_index = card_index
+        self._clamp_selection()
+        self.selection_visible = True
+        self.update()
+
+    def _close_modal(self) -> None:
+        modal = self.active_modal
+        if modal is None:
+            return
+        self.active_modal = None
+        modal.hide()
+        modal.deleteLater()
+        if not self.embedded:
+            self.setFocus(Qt.ShortcutFocusReason)
+        self.selection_visible = True
+        self.update()
+
+    def resizeEvent(self, event) -> None:
+        if self.active_modal is not None:
+            self.active_modal.setGeometry(self.rect())
+        super().resizeEvent(event)
+
+    def card_body_font_size(self) -> int:
+        """Compute the active card grid body font size in points."""
+        count = max(1, len(self.deck.cards))
+        columns, rows = self.grid_dimensions(count)
+        margin_x = max(42, self.width() * 0.055)
+        margin_y = max(42, self.height() * 0.075)
+        gap = max(18, min(self.width(), self.height()) * 0.026)
+        tile_w = (self.width() - margin_x * 2 - gap * (columns - 1)) / columns
+        tile_h = (self.height() - margin_y * 2 - gap * (rows - 1)) / rows
+        scale = min(tile_w / 360, tile_h / 245)
+        return max(12, min(19, int(14 * scale)))
+
+    def open_card_editor(self) -> None:
+        """Open the inline editor focused on the selected card body."""
+        if self.embedded or self.deck_finder_open:
+            return
+        try:
+            self._ensure_sources()
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+            return
+
+        deck_idx = self.deck_index
+        card_idx = self.card_index
+        card = self.card
+
+        def save(title: str, key: str, body: str) -> str | None:
+            try:
+                sources = self.sources or self._ensure_sources()
+                undo = save_edited_card(sources, deck_idx, card_idx, title, key, body)
+                self.undo_stack.append(undo)
+                self._reload_sources(deck_idx, card_idx)
+                self._close_modal()
+                self._notify(f"Saved '{title.strip()}'")
+                return None
+            except Exception as exc:
+                return str(exc)
+
+        self._close_modal()
+        self.active_modal = CardEditorOverlay(
+            self,
+            self.theme,
+            self.rich_text,
+            on_save=save,
+            on_cancel=self._close_modal,
+            title=card.title,
+            key=card.key,
+            body=card.body,
+            focus_title=False,
+            body_size=self.card_body_font_size(),
+        )
+
+    def open_new_card_editor(self, from_clipboard: bool = False) -> None:
+        """Open the inline editor for a new card focused on the title."""
+        if self.embedded or self.deck_finder_open:
+            return
+        try:
+            self._ensure_sources()
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+            return
+
+        deck_idx = self.deck_index
+        origin_card_idx = self.card_index
+        initial_body = QApplication.clipboard().text() if from_clipboard else ""
+
+        def save(title: str, key: str, body: str) -> str | None:
+            try:
+                sources = self.sources or self._ensure_sources()
+                undo = create_card(sources, deck_idx, title, key, body)
+                self.undo_stack.append(replace(undo, deck_index=deck_idx, card_index=origin_card_idx))
+                self._reload_sources(deck_idx, None)
+                self.card_index = len(self.deck.cards) - 1
+                self._close_modal()
+                self._notify(f"Created '{title.strip()}'")
+                return None
+            except Exception as exc:
+                return str(exc)
+
+        self._close_modal()
+        self.active_modal = CardEditorOverlay(
+            self,
+            self.theme,
+            self.rich_text,
+            on_save=save,
+            on_cancel=self._close_modal,
+            body=initial_body,
+            focus_title=True,
+            body_size=self.card_body_font_size(),
+        )
+
+    def archive_selected(self) -> None:
+        """Archive the selected card immediately without confirmation."""
+        if self.embedded or self.deck_finder_open:
+            return
+        try:
+            sources = self._ensure_sources()
+            title = self.card.title
+            undo = archive_card(self.config_path, sources, self.deck_index, self.card_index)
+            self.undo_stack.append(undo)
+            self._reload_sources()
+            self._notify(f"Archived '{title}' · Ctrl+Z to undo")
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+
+    def open_move_selector(self) -> None:
+        """Open the selector to move the current card to another deck."""
+        if self.embedded or self.deck_finder_open:
+            return
+        if len(self.decks) < 2:
+            self._notify("No other decks")
+            return
+        try:
+            self._ensure_sources()
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+            return
+
+        src_deck_idx = self.deck_index
+        src_card_idx = self.card_index
+        card_title = self.card.title
+        items = [
+            SelectorItem(
+                str(idx),
+                deck.name,
+                "1 card" if len(deck.cards) == 1 else f"{len(deck.cards)} cards",
+            )
+            for idx, deck in enumerate(self.decks)
+            if idx != src_deck_idx
+        ]
+
+        def choose(item: SelectorItem) -> None:
+            target_idx = int(item.item_id)
+            target_name = self.decks[target_idx].name
+            self._close_modal()
+            try:
+                sources = self._ensure_sources()
+                undo = move_card(sources, src_deck_idx, src_card_idx, target_idx)
+                self.undo_stack.append(undo)
+                self._reload_sources()
+                self._notify(f"Moved '{card_title}' to {target_name}")
+            except Exception as exc:
+                self._notify(str(exc), error=True, timeout_ms=4500)
+
+        self._close_modal()
+        self.active_modal = QuickSelector(
+            self,
+            self.theme,
+            items=items,
+            placeholder=f"Move '{card_title}' to...",
+            on_select=choose,
+            on_cancel=self._close_modal,
+        )
+
+    def open_restore_selector(self) -> None:
+        """Open the selector to restore an archived card."""
+        if self.embedded or self.deck_finder_open:
+            return
+        try:
+            archived = load_archived_cards(self.config_path)
+            self._ensure_sources()
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+            return
+
+        if not archived:
+            self._notify("No archived cards")
+            return
+
+        by_id: dict[str, ArchivedCard] = {entry.id: entry for entry in archived}
+        items = [
+            SelectorItem(entry.id, entry.title, entry.deck_name)
+            for entry in archived
+        ]
+
+        def choose(item: SelectorItem) -> None:
+            entry = by_id[item.item_id]
+            self._close_modal()
+            try:
+                sources = self._ensure_sources()
+                undo, r_deck, r_card = restore_archived_card(
+                    self.config_path,
+                    sources,
+                    entry,
+                    self.deck_index,
+                    self.card_index,
+                )
+                self.undo_stack.append(undo)
+                self._reload_sources()
+                if r_deck >= 0:
+                    self.deck_index = r_deck
+                    self.card_index = r_card
+                else:
+                    match = next(
+                        (
+                            idx
+                            for idx, loc in enumerate(self.sources.deck_locations)
+                            if loc.file_path == entry.deck_file.resolve()
+                            and loc.deck_name == entry.deck_name
+                        ),
+                        0,
+                    )
+                    self.deck_index = match
+                    self.card_index = min(entry.card_index, len(self.deck.cards) - 1)
+                self._clamp_selection()
+                self._notify(f"Restored '{entry.title}'")
+            except Exception as exc:
+                self._notify(str(exc), error=True, timeout_ms=4500)
+
+        self._close_modal()
+        self.active_modal = QuickSelector(
+            self,
+            self.theme,
+            items=items,
+            placeholder="Restore archived card...",
+            on_select=choose,
+            on_cancel=self._close_modal,
+        )
+
+    def undo_last_action(self) -> None:
+        """Undo the most recent card management action on disk and in UI."""
+        if self.embedded or self.deck_finder_open:
+            return
+        if not self.undo_stack:
+            self._notify("Nothing to undo")
+            return
+
+        entry = self.undo_stack[-1]
+        try:
+            apply_undo(entry)
+            self.undo_stack.pop()
+            self._reload_sources(entry.deck_index, entry.card_index)
+            self._notify(f"Undid {entry.label}")
+        except StorageError as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+        except Exception as exc:
+            self._notify(f"Undo failed: {exc}", error=True, timeout_ms=4500)
 
     def set_appearance(self, appearance: Appearance) -> None:
         """Apply appearance settings to the overlay renderer.
@@ -343,9 +662,37 @@ class PromptDeck(QWidget):
         """
         self.selection_visible = True
         key = event.key()
+        mods = event.modifiers()
+
+        if self.active_modal is not None:
+            return
 
         if self.deck_finder_open:
             self.handle_deck_finder_key(event)
+            return
+
+        if not self.embedded and (mods & Qt.ControlModifier):
+            if key == Qt.Key_E:
+                self.open_card_editor()
+                return
+            if key == Qt.Key_N:
+                self.open_new_card_editor(from_clipboard=bool(mods & Qt.ShiftModifier))
+                return
+            if key == Qt.Key_D:
+                self.archive_selected()
+                return
+            if key == Qt.Key_M:
+                self.open_move_selector()
+                return
+            if key == Qt.Key_R:
+                self.open_restore_selector()
+                return
+            if key == Qt.Key_Z:
+                self.undo_last_action()
+                return
+            return
+
+        if mods & Qt.AltModifier:
             return
 
         if key == Qt.Key_Slash or event.text() == "/":
@@ -576,6 +923,13 @@ class PromptDeck(QWidget):
             super().focusOutEvent(event)
             return
 
+        focus_widget = QApplication.focusWidget()
+        if self.active_modal is not None or (
+            focus_widget is not None and self.isAncestorOf(focus_widget)
+        ):
+            super().focusOutEvent(event)
+            return
+
         self.selection_visible = False
         self.update()
 
@@ -702,17 +1056,12 @@ class PromptDeck(QWidget):
         painter.drawText(pill, Qt.AlignCenter, label)
 
     def draw_status(self, painter: QPainter):
-        """Draw an error reported by loading or clipboard integration.
-
-        Parameters
-        ----------
-        painter : QPainter
-            Painter used to draw on the overlay.
-        """
+        """Draw a brief transient notification or error message."""
         if not self.status:
             return
 
-        painter.setPen(self.theme.error)
+        color = self.theme.error if self.status_is_error else self.theme.alpha(self.theme.text, 220)
+        painter.setPen(color)
         painter.setFont(QFont("Inter", 12, QFont.DemiBold))
 
         rect = QRectF(30, self.height() - 38, self.width() - 60, 24)
@@ -879,8 +1228,8 @@ class PromptDeck(QWidget):
         scale = min(horizontal_scale, vertical_scale)
 
         pad = 22 * scale
-        title_size = max(16, min(29, int(21 * scale)))
         body_size = max(12, min(19, int(14 * scale)))
+        title_size = round(body_size * 1.50)
 
         if selected:
             fill = QLinearGradient(rect.topLeft(), rect.bottomRight())
@@ -890,12 +1239,10 @@ class PromptDeck(QWidget):
 
             border = self.theme.selected_border
             title_color = self.theme.selected_text
-            body_color = self.theme.alpha(self.theme.selected_text, 225)
         else:
             fill = self.theme.alpha(self.theme.card, 224)
             border = self.theme.alpha(self.theme.muted, 205)
             title_color = self.theme.text
-            body_color = self.theme.alpha(self.theme.body_text, 225)
 
         if selected:
             painter.setPen(QPen(self.theme.alpha(self.theme.selected_border, 110), 8))
@@ -945,28 +1292,19 @@ class PromptDeck(QWidget):
         )
         painter.drawText(title_rect, Qt.AlignTop, "\n".join(title_lines))
 
-        preview = " ".join(card.body.split())
         body_font = QFont("Inter", body_size)
-        body_metrics = QFontMetrics(body_font)
-
         title_block_height = len(title_lines) * title_metrics.lineSpacing()
         body_top = 20 * scale + title_block_height + 16 * scale
         body_rect = rect.adjusted(pad, body_top, -pad, -20 * scale)
 
-        max_body_lines = 12 if selected else 10
-
-        body_lines = self.fit_lines(
-            preview,
-            body_metrics,
-            body_rect.width(),
-            body_rect.height(),
-            max_lines=max_body_lines,
+        self.rich_text.draw_body(
+            painter,
+            card.body,
+            body_rect,
+            body_font,
+            self.theme,
+            selected,
         )
-        wrapped_body = "\n".join(body_lines)
-
-        painter.setPen(body_color)
-        painter.setFont(body_font)
-        painter.drawText(body_rect, Qt.AlignTop, wrapped_body)
 
     def fit_lines(
         self,
