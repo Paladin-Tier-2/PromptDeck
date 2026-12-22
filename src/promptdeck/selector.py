@@ -15,13 +15,6 @@ class SelectorItem:
     item_id: str
     label: str
     meta: str = ""
-    group: str = ""
-
-
-INPUT_H = 42.0
-ROW_H = 38.0
-HEADER_H = 22.0
-LIST_PAD = 5.0
 
 
 class QuickSelector(QWidget):
@@ -62,32 +55,12 @@ class QuickSelector(QWidget):
         substring: list[SelectorItem] = []
         for item in self.items:
             label_cf = item.label.casefold()
+            meta_cf = item.meta.casefold()
             if label_cf.startswith(needle):
                 prefix.append(item)
-            elif (
-                needle in label_cf
-                or needle in item.meta.casefold()
-                or needle in item.group.casefold()
-            ):
+            elif needle in label_cf or needle in meta_cf:
                 substring.append(item)
         return prefix + substring
-
-    def _layout_rows(
-        self, visible: list[SelectorItem]
-    ) -> tuple[list[tuple[int, float, str | None]], float]:
-        """Return (row_pos, y_offset, group_header) slots and inner list height."""
-        slots: list[tuple[int, float, str | None]] = []
-        y = 0.0
-        prev_group: str | None = None
-        for pos, item in enumerate(visible):
-            header = None
-            if item.group and item.group != prev_group:
-                header = item.group
-                y += HEADER_H
-                prev_group = item.group
-            slots.append((pos, y, header))
-            y += ROW_H
-        return slots, y
 
     def popup_rect(self) -> QRectF:
         """Compute a compact centered rectangle fitted to the visible rows."""
@@ -107,12 +80,11 @@ class QuickSelector(QWidget):
         max_w = min(680.0, max(320.0, self.width() * 0.60))
         width = max(300.0, min(max_w, widest))
 
-        list_h = 0.0
-        if matches:
-            _, visible, _ = self._visible_window(matches)
-            _, inner_h = self._layout_rows(visible)
-            list_h = inner_h + LIST_PAD * 2.0
-        height = INPUT_H + (8.0 + list_h if list_h else 0.0)
+        input_h = 42.0
+        row_h = 38.0
+        visible_count = min(self.max_rows, len(matches))
+        list_h = (visible_count * row_h + 10.0) if visible_count else 0.0
+        height = input_h + (8.0 + list_h if list_h else 0.0)
 
         left = (self.width() - width) * 0.5
         top = (self.height() - height) * 0.5
@@ -178,16 +150,15 @@ class QuickSelector(QWidget):
             self.on_cancel()
             return
         matches = self.filtered_items()
-        list_top = popup.top() + INPUT_H + 8.0 + LIST_PAD
-        rel_y = event.position().y() - list_top
-        if rel_y >= 0.0 and matches:
+        list_top = popup.top() + 50.0 + 5.0
+        row_h = 38.0
+        if event.position().y() >= list_top and matches:
             window_start, visible, _ = self._visible_window(matches)
-            slots, _ = self._layout_rows(visible)
-            for pos, row_y, _ in slots:
-                if row_y <= rel_y < row_y + ROW_H:
-                    self.selected_index = window_start + pos
-                    self.on_select(visible[pos])
-                    return
+            idx = int((event.position().y() - list_top) // row_h)
+            if 0 <= idx < len(visible):
+                self.selected_index = window_start + idx
+                self.on_select(visible[idx])
+                return
         super().mousePressEvent(event)
 
     def paintEvent(self, event) -> None:
@@ -216,45 +187,29 @@ class QuickSelector(QWidget):
             return
 
         window_start, visible, selected = self._visible_window(matches)
-        slots, inner_h = self._layout_rows(visible)
+        row_h = 38.0
         panel = QRectF(
             popup.left(),
             input_rect.bottom() + 8.0,
             popup.width(),
-            inner_h + LIST_PAD * 2.0,
+            len(visible) * row_h + 10.0,
         )
         painter.setPen(QPen(self.theme.alpha(self.theme.muted, 190), 1))
         painter.setBrush(self.theme.alpha(self.theme.card, 248))
         painter.drawRoundedRect(panel, 10, 10)
 
-        header_font = QFont("Inter", 9, QFont.DemiBold)
         label_font = QFont("Inter", 12, QFont.DemiBold)
         meta_font = QFont("Inter", 11)
         label_fm = QFontMetricsF(label_font)
         meta_fm = QFontMetricsF(meta_font)
         tint = self.theme.alpha(self.theme.accent, 68)
 
-        for pos, row_y, header in slots:
-            item = visible[pos]
-            if header:
-                painter.setFont(header_font)
-                painter.setPen(self.theme.alpha(self.theme.body_text, 130))
-                painter.drawText(
-                    QRectF(
-                        panel.left() + 17.0,
-                        panel.top() + LIST_PAD + row_y - HEADER_H + 2.0,
-                        panel.width() - 34.0,
-                        HEADER_H - 4.0,
-                    ),
-                    Qt.AlignBottom | Qt.AlignLeft,
-                    header.upper(),
-                )
-
+        for pos, item in enumerate(visible):
             row = QRectF(
-                panel.left() + LIST_PAD,
-                panel.top() + LIST_PAD + row_y,
-                panel.width() - LIST_PAD * 2.0,
-                ROW_H,
+                panel.left() + 5.0,
+                panel.top() + 5.0 + pos * row_h,
+                panel.width() - 10.0,
+                row_h,
             )
             # Stroke-accent framing with 1px transparent base border prevents row jitter.
             if window_start + pos == selected:
@@ -265,7 +220,7 @@ class QuickSelector(QWidget):
                 painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(row, 7, 7)
 
-            meta_text = meta_fm.elidedText(item.meta, Qt.ElideRight, int(row.width() * 0.48)) if item.meta else ""
+            meta_text = meta_fm.elidedText(item.meta, Qt.ElideRight, int(row.width() * 0.40)) if item.meta else ""
             meta_reserve = (meta_fm.horizontalAdvance(meta_text) + 20.0) if meta_text else 0.0
             label_avail = max(40.0, row.width() - 24.0 - meta_reserve)
             label_text = label_fm.elidedText(item.label, Qt.ElideRight, int(label_avail))
