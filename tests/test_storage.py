@@ -18,6 +18,8 @@ from promptdeck.storage import (
     restore_archived_card,
     save_edited_card,
     scan_sources,
+    swap_cards,
+    swap_decks,
 )
 
 
@@ -316,6 +318,95 @@ class StorageTests(unittest.TestCase):
             self.assertEqual([c.title for c in reloaded[0].cards], ["Two", "One"])
             apply_undo(undo)
             self.assertEqual([d.name for d in load_decks(cfg_file)], ["First", "Second"])
+
+    def test_swap_cards_preserves_comments_inline_arrays_and_undo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file = self.make_multi_file_config(root)
+            ai_path = root / "decks" / "00-ai.toml"
+            ai_before = ai_path.read_text(encoding="utf-8")
+
+            sources = scan_sources(root / "decks.toml")
+            undo = swap_cards(sources, deck_index=0, first_index=0, second_index=1)
+            reloaded = load_app_config(cfg_file)
+            self.assertEqual([c.title for c in reloaded.decks[0].cards], ["Second", "Tone"])
+
+            ai_after = ai_path.read_text(encoding="utf-8")
+            self.assertIn("# Header comment stays", ai_after)
+            self.assertIn("# inline comment", ai_after)
+            self.assertTrue(ai_after.rstrip().endswith("# Trailing file comment stays"))
+
+            apply_undo(undo)
+            self.assertEqual(ai_path.read_text(encoding="utf-8"), ai_before)
+
+            # Inline cards array and EOF-without-newline AoT both swap cleanly.
+            inline_file = root / "inline.toml"
+            inline_file.write_text(
+                '[[decks]]\nname = "In"\n'
+                'cards = [{ title = "A", body = "1" }, { title = "B", body = "2" }]\n',
+                encoding="utf-8",
+            )
+            swap_cards(scan_sources(inline_file), 0, 0, 1)
+            self.assertEqual([c.title for c in load_decks(inline_file)[0].cards], ["B", "A"])
+
+            no_eof_nl = root / "no_nl.toml"
+            no_eof_nl.write_text(
+                '[[decks]]\nname = "Tight"\n'
+                '[[decks.cards]]\ntitle = "A"\nbody = "1"\n'
+                '[[decks.cards]]\ntitle = "B"\nbody = "2"',
+                encoding="utf-8",
+            )
+            swap_cards(scan_sources(no_eof_nl), 0, 0, 1)
+            self.assertEqual([c.title for c in load_decks(no_eof_nl)[0].cards], ["B", "A"])
+
+    def test_swap_decks_across_files_and_same_file_with_undo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file = self.make_multi_file_config(root)
+            decks_root = root / "decks.toml"
+            decks_before = decks_root.read_text(encoding="utf-8")
+
+            # Cross-file swap writes deck_order into decks.toml and preserves comments.
+            sources = scan_sources(decks_root)
+            undo = swap_decks(decks_root, sources, 0, 1)
+            self.assertEqual([d.name for d in load_app_config(cfg_file).decks], ["Solo", "AI"])
+            self.assertEqual([d.name for d in scan_sources(decks_root).decks], ["Solo", "AI"])
+            self.assertIn("# Root include comment", decks_root.read_text(encoding="utf-8"))
+
+            apply_undo(undo)
+            self.assertEqual(decks_root.read_text(encoding="utf-8"), decks_before)
+            self.assertEqual([d.name for d in load_decks(decks_root)], ["AI", "Solo"])
+
+            # Same-file swap without deck_order reorders [[decks]] directly in place.
+            single = root / "single.toml"
+            single.write_text(
+                '# Header\n[[decks]]\nname = "One"\n'
+                '[[decks.cards]]\ntitle = "A"\nbody = "1"\n\n'
+                '[[decks]]\nname = "Two"\n'
+                '[[decks.cards]]\ntitle = "B"\nbody = "2"\n\n'
+                '# EOF\n',
+                encoding="utf-8",
+            )
+            single_before = single.read_text(encoding="utf-8")
+            undo_single = swap_decks(single, scan_sources(single), 0, 1)
+            self.assertEqual([d.name for d in load_decks(single)], ["Two", "One"])
+            single_after = single.read_text(encoding="utf-8")
+            self.assertNotIn("deck_order", single_after)
+            self.assertTrue(single_after.rstrip().endswith("# EOF"))
+            apply_undo(undo_single)
+            self.assertEqual(single.read_text(encoding="utf-8"), single_before)
+
+            # Duplicate deck names across separate files fail clearly instead of silently misordering.
+            dup_root = root / "dup.toml"
+            (root / "dup_parts").mkdir()
+            dup_root.write_text('include = ["dup_parts/*.toml"]\n', encoding="utf-8")
+            for fname in ("a.toml", "b.toml"):
+                (root / "dup_parts" / fname).write_text(
+                    '[[decks]]\nname = "Same"\n[[decks.cards]]\ntitle = "X"\nbody = "Y"\n',
+                    encoding="utf-8",
+                )
+            with self.assertRaisesRegex(StorageError, "duplicate names"):
+                swap_decks(dup_root, scan_sources(dup_root), 0, 1)
 
 
 if __name__ == "__main__":

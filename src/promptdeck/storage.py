@@ -28,7 +28,15 @@ try:
 except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
-from .config import Deck, DeckConfigError, _include_patterns, _parse_decks, _read_toml
+from .config import (
+    Deck,
+    DeckConfigError,
+    _deck_order,
+    _include_patterns,
+    _parse_decks,
+    _read_toml,
+    order_by_deck_names,
+)
 
 
 class StorageError(ValueError):
@@ -766,12 +774,115 @@ def _insert_deck_into_document(document, deck_item, deck_index: int) -> None:
         decks.append(adapted_deck)
 
 
+def _last_leaf_table(table):
+    """Return the deepest trailing ``Table`` owning inter-table trivia.
+
+    In ``tomlkit``, blank lines and comments that sit after a ``[[decks]]``
+    block are attached to the tail of its last nested ``[[decks.cards]]``
+    table rather than the outer deck table itself.
+
+    Parameters
+    ----------
+    table : tomlkit.items.Table
+        Outer ``AoT`` table entry to inspect.
+
+    Returns
+    -------
+    tomlkit.items.Table
+        Innermost trailing table whose body holds the slot's trailing trivia.
+    """
+    from tomlkit.items import AoT
+
+    for key, item in reversed(table.value.body):
+        if key is not None:
+            if isinstance(item, AoT) and item.body:
+                return _last_leaf_table(item.body[-1])
+            return table
+
+    return table
+
+
+def _detach_table_tail(table) -> tuple[object, list]:
+    """Split trailing comments and blank lines off an ``AoT`` table entry.
+
+    Also ensures the last key-value item ends with a newline so moving an
+    EOF entry into an earlier slot never fuses onto the next table header.
+
+    Parameters
+    ----------
+    table : tomlkit.items.Table
+        ``AoT`` table entry to detach trailing trivia from.
+
+    Returns
+    -------
+    tuple[tomlkit.items.Table, list]
+        Leaf table mutated in place and its detached trailing ``(None, item)``
+        body rows.
+    """
+    leaf = _last_leaf_table(table)
+    body = leaf.value.body
+    last_kv_index = -1
+
+    for index, (key, _item) in enumerate(body):
+        if key is not None:
+            last_kv_index = index
+
+    if last_kv_index >= 0:
+        last_item = body[last_kv_index][1]
+        if hasattr(last_item, "trivia") and not last_item.trivia.trail.endswith("\n"):
+            last_item.trivia.trail += "\n"
+
+    tail = list(body[last_kv_index + 1 :])
+    leaf.value._body = list(body[: last_kv_index + 1])
+
+    return leaf, tail
+
+
+def _swap_toml_sequence(sequence, first_index: int, second_index: int) -> None:
+    """Swap two items inside a ``tomlkit`` ``AoT`` or inline ``Array``.
+
+    For ``[[...]]`` arrays of tables, trailing inter-table comments stay anchored
+    to their original file slots so EOF and section header comments never drift.
+
+    Parameters
+    ----------
+    sequence : tomlkit.items.AoT or tomlkit.items.Array
+        Collection mutated in place.
+    first_index : int
+        Zero-based index of the first item.
+    second_index : int
+        Zero-based index of the second item.
+
+    Returns
+    -------
+    None
+    """
+    from tomlkit.items import AoT
+
+    if not isinstance(sequence, AoT):
+        sequence[first_index], sequence[second_index] = (
+            sequence[second_index],
+            sequence[first_index],
+        )
+        return
+
+    first_table = sequence.body[first_index]
+    second_table = sequence.body[second_index]
+    first_leaf, first_tail = _detach_table_tail(first_table)
+    second_leaf, second_tail = _detach_table_tail(second_table)
+
+    sequence.body[first_index], sequence.body[second_index] = second_table, first_table
+    # Keep each slot's trailing whitespace/comments anchored at its original position.
+    second_leaf.value._body.extend(first_tail)
+    first_leaf.value._body.extend(second_tail)
+
+
 def scan_sources(deck_source: Path) -> LoadedSources:
     """Load decks along with source file locations and content snapshots.
 
-    Follows the exact same recursive ``include`` traversal and filename sort
-    order as :func:`promptdeck.config.load_decks` so deck and card indices
-    align one-to-one.
+    Follows the exact same recursive ``include`` traversal, filename sort
+    order, and optional root ``deck_order`` as :func:`promptdeck.config.load_decks`
+    so deck and card indices align one-to-one.
 
     Parameters
     ----------
@@ -793,12 +904,13 @@ def scan_sources(deck_source: Path) -> LoadedSources:
     if not source.is_file():
         raise DeckConfigError(f"Configuration not found: {source}")
 
-    decks: list[Deck] = []
-    deck_locations: list[DeckLocation] = []
-    card_locations: list[list[CardLocation]] = []
+    deck_entries: list[tuple[Deck, DeckLocation, list[CardLocation]]] = []
     snapshots: dict[Path, FileSnapshot] = {}
+    root_deck_order: list[str] = []
 
-    def walk(path: Path, visited: set[Path]) -> None:
+    def walk(path: Path, visited: set[Path], is_root: bool = False) -> None:
+        nonlocal root_deck_order
+
         resolved = path.resolve()
         if resolved in visited:
             return
@@ -806,31 +918,38 @@ def scan_sources(deck_source: Path) -> LoadedSources:
 
         data = _read_toml(resolved)
         snapshots[resolved] = _snapshot_file(resolved)
+        if is_root:
+            root_deck_order = _deck_order(data.get("deck_order", []), resolved)
+
         parsed_decks = _parse_decks(data.get("decks", []), resolved)
 
         for local_deck_index, deck in enumerate(parsed_decks):
-            decks.append(deck)
-            deck_locations.append(DeckLocation(resolved, local_deck_index, deck.name))
-            card_locations.append(
-                [
-                    CardLocation(resolved, local_deck_index, local_card_index, deck.name)
-                    for local_card_index in range(len(deck.cards))
-                ]
-            )
+            location = DeckLocation(resolved, local_deck_index, deck.name)
+            cards = [
+                CardLocation(resolved, local_deck_index, local_card_index, deck.name)
+                for local_card_index in range(len(deck.cards))
+            ]
+            deck_entries.append((deck, location, cards))
 
         for pattern in _include_patterns(data.get("include", []), resolved):
             matches = sorted(glob.glob(str(resolved.parent / pattern)))
             for match in matches:
                 walk(Path(match), visited)
 
-    walk(source, set())
-    if not decks:
+    walk(source, set(), is_root=True)
+    if not deck_entries:
         raise DeckConfigError(f"No decks found in {source}")
 
+    ordered_entries = order_by_deck_names(
+        deck_entries,
+        root_deck_order,
+        lambda entry: entry[0].name,
+    )
+
     return LoadedSources(
-        decks=decks,
-        deck_locations=deck_locations,
-        card_locations=card_locations,
+        decks=[entry[0] for entry in ordered_entries],
+        deck_locations=[entry[1] for entry in ordered_entries],
+        card_locations=[entry[2] for entry in ordered_entries],
         snapshots=snapshots,
     )
 
@@ -1409,6 +1528,167 @@ def restore_archived_card(
     )
 
     return RestoreResult(undo, restored_deck_index, restored_card_index)
+
+
+def swap_cards(
+    sources: LoadedSources,
+    deck_index: int,
+    first_index: int,
+    second_index: int,
+) -> UndoEntry:
+    """Swap two cards within the same deck in its source TOML file.
+
+    Parameters
+    ----------
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    deck_index : int
+        Global zero-based index of the owning deck.
+    first_index : int
+        Zero-based index of the currently selected card.
+    second_index : int
+        Zero-based index of the card to swap with.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record restoring the original file bytes and ``first_index``.
+
+    Raises
+    ------
+    StorageError
+        If indices are identical or out of bounds, or TOML validation fails.
+    ExternalModificationError
+        If the deck's TOML file changed externally since ``sources`` was loaded.
+    """
+    import tomlkit
+
+    cards_in_deck = sources.decks[deck_index].cards
+    if first_index == second_index:
+        raise StorageError("Cannot swap a card with itself")
+    if not (0 <= first_index < len(cards_in_deck) and 0 <= second_index < len(cards_in_deck)):
+        raise StorageError("Card index out of range")
+
+    first_location = sources.card_locations[deck_index][first_index]
+    second_location = sources.card_locations[deck_index][second_index]
+    snapshot = sources.snapshots[first_location.file_path]
+    _verify_snapshot(snapshot)
+
+    raw_text = snapshot.content.decode("utf-8")
+    newline = _detect_newline(raw_text)
+    document = tomlkit.parse(raw_text)
+    cards_seq = document["decks"][first_location.deck_index]["cards"]
+    _swap_toml_sequence(cards_seq, first_location.card_index, second_location.card_index)
+
+    updated_bytes = _encode_document(document, first_location.file_path, newline)
+    card_title = cards_in_deck[first_index].title
+    return _commit_writes(
+        expected_bytes={first_location.file_path: snapshot.content},
+        new_contents={first_location.file_path: updated_bytes},
+        deck_index=deck_index,
+        card_index=first_index,
+        label=f"swap '{card_title}'",
+    )
+
+
+def swap_decks(
+    deck_source: Path,
+    sources: LoadedSources,
+    first_index: int,
+    second_index: int,
+    current_card_index: int = 0,
+) -> UndoEntry:
+    """Swap the display order of two decks persistently.
+
+    When both decks live in the same TOML file and the root file does not use
+    an explicit ``deck_order`` override, the two ``decks`` entries are swapped
+    directly in place. Across included files (or when ``deck_order`` is already
+    present), ``deck_order`` in ``deck_source`` is updated non-destructively.
+
+    Parameters
+    ----------
+    deck_source : Path
+        Root deck TOML file (``decks.toml`` or direct deck file).
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    first_index : int
+        Global zero-based index of the active deck.
+    second_index : int
+        Global zero-based index of the deck to swap with.
+    current_card_index : int, optional
+        Selected card index saved in the returned undo record.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record restoring the previous file bytes and ``first_index``.
+
+    Raises
+    ------
+    StorageError
+        If indices are invalid, or duplicate deck names prevent unambiguous
+        cross-file ordering.
+    ExternalModificationError
+        If the target TOML file changed externally since ``sources`` was loaded.
+    """
+    import tomlkit
+
+    deck_count = len(sources.decks)
+    if first_index == second_index:
+        raise StorageError("Cannot swap a deck with itself")
+    if not (0 <= first_index < deck_count and 0 <= second_index < deck_count):
+        raise StorageError("Deck index out of range")
+
+    root_path = deck_source.expanduser().resolve()
+    root_snapshot = sources.snapshots[root_path]
+    _verify_snapshot(root_snapshot)
+
+    first_location = sources.deck_locations[first_index]
+    second_location = sources.deck_locations[second_index]
+    root_text = root_snapshot.content.decode("utf-8")
+    root_document = tomlkit.parse(root_text)
+    has_explicit_order = "deck_order" in root_document
+    deck_name = sources.decks[first_index].name
+
+    if first_location.file_path == second_location.file_path and not has_explicit_order:
+        file_snapshot = sources.snapshots[first_location.file_path]
+        _verify_snapshot(file_snapshot)
+        file_text = file_snapshot.content.decode("utf-8")
+        file_newline = _detect_newline(file_text)
+        document = tomlkit.parse(file_text)
+        _swap_toml_sequence(
+            document["decks"],
+            first_location.deck_index,
+            second_location.deck_index,
+        )
+        updated_bytes = _encode_document(document, first_location.file_path, file_newline)
+        return _commit_writes(
+            expected_bytes={first_location.file_path: file_snapshot.content},
+            new_contents={first_location.file_path: updated_bytes},
+            deck_index=first_index,
+            card_index=current_card_index,
+            label=f"swap deck '{deck_name}'",
+        )
+
+    reordered_names = [deck.name for deck in sources.decks]
+    if len(set(reordered_names)) != len(reordered_names):
+        raise StorageError("Cannot reorder decks with duplicate names across files")
+
+    reordered_names[first_index], reordered_names[second_index] = (
+        reordered_names[second_index],
+        reordered_names[first_index],
+    )
+    root_document["deck_order"] = reordered_names
+    root_newline = _detect_newline(root_text)
+    updated_root = _encode_document(root_document, root_path, root_newline)
+
+    return _commit_writes(
+        expected_bytes={root_path: root_snapshot.content},
+        new_contents={root_path: updated_root},
+        deck_index=first_index,
+        card_index=current_card_index,
+        label=f"swap deck '{deck_name}'",
+    )
 
 
 def apply_undo(entry: UndoEntry) -> None:
