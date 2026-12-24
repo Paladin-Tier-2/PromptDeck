@@ -41,6 +41,7 @@ from .storage import (
     create_deck,
     load_archived_cards,
     move_card,
+    rename_deck,
     restore_archived_card,
     save_edited_card,
     scan_sources,
@@ -646,6 +647,59 @@ class PromptDeck(QWidget):
             on_cancel=self._close_modal,
         )
 
+    def open_rename_deck_prompt(self) -> None:
+        """Open a single-line prompt pre-filled with the active deck name.
+
+        Returns
+        -------
+        None
+        """
+        if self.embedded or self.deck_finder_open:
+            return
+        try:
+            self._ensure_sources()
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+            return
+
+        deck_index = self.deck_index
+        card_index = self.card_index
+        old_name = self.deck.name
+
+        def submit_name(raw_name: str) -> str | None:
+            clean_name = raw_name.strip()
+            if not clean_name:
+                return "Deck name cannot be empty"
+            if clean_name == old_name:
+                self._close_modal()
+                return None
+            try:
+                sources = self.sources or self._ensure_sources()
+                undo = rename_deck(
+                    self.deck_source,
+                    sources,
+                    deck_index,
+                    clean_name,
+                    current_card_index=card_index,
+                )
+                self.undo_stack.append(undo)
+                self._reload_sources(deck_index, card_index)
+                self._close_modal()
+                self._notify(f"Renamed deck to '{clean_name}'")
+                return None
+            except Exception as exc:
+                return str(exc)
+
+        self._close_modal()
+        self.active_modal = TextPrompt(
+            self,
+            self.theme,
+            placeholder="Rename deck...",
+            on_submit=submit_name,
+            on_cancel=self._close_modal,
+            initial_value=old_name,
+        )
+
     def archive_selected(self) -> None:
         """Archive the selected card immediately without a confirmation dialog.
 
@@ -1189,6 +1243,10 @@ class PromptDeck(QWidget):
                     step = columns if key in (Qt.Key_Down, Qt.Key_J) else -columns
                     self.swap_selected_card(step)
                     return
+            return
+
+        if not self.embedded and key == Qt.Key_F2:
+            self.open_rename_deck_prompt()
             return
 
         if key == Qt.Key_Slash or event.text() == "/":

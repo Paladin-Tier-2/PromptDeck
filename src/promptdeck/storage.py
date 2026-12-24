@@ -1854,6 +1854,109 @@ def create_deck(
     )
 
 
+def rename_deck(
+    deck_source: Path,
+    sources: LoadedSources,
+    deck_index: int,
+    new_name: str,
+    current_card_index: int = 0,
+) -> UndoEntry:
+    """Rename an existing deck in its source TOML file and update ``deck_order``.
+
+    Parameters
+    ----------
+    deck_source : Path
+        Root deck TOML file (``decks.toml`` or direct deck file).
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    deck_index : int
+        Global zero-based index of the deck to rename.
+    new_name : str
+        Replacement display name for the deck.
+    current_card_index : int, optional
+        Selected card index saved in the returned undo record.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record reverting both the deck file and any updated ``deck_order``.
+
+    Raises
+    ------
+    StorageError
+        If ``new_name`` is empty or already used by another deck.
+    ExternalModificationError
+        If an affected TOML file changed externally since ``sources`` was loaded.
+    """
+    import tomlkit
+
+    clean_name = new_name.strip()
+    if not clean_name:
+        raise StorageError("Deck name cannot be empty")
+
+    old_name = sources.decks[deck_index].name
+    duplicate = any(
+        index != deck_index and deck.name.casefold() == clean_name.casefold()
+        for index, deck in enumerate(sources.decks)
+    )
+    if duplicate:
+        raise StorageError(f"Deck '{clean_name}' already exists")
+
+    location = sources.deck_locations[deck_index]
+    deck_snapshot = sources.snapshots[location.file_path]
+    _verify_snapshot(deck_snapshot)
+
+    deck_text = deck_snapshot.content.decode("utf-8")
+    deck_newline = _detect_newline(deck_text)
+    deck_document = tomlkit.parse(deck_text)
+    deck_document["decks"][location.deck_index]["name"] = clean_name
+
+    root_path = deck_source.expanduser().resolve()
+    if root_path == location.file_path:
+        if "deck_order" in deck_document:
+            deck_document["deck_order"] = [
+                clean_name if name == old_name else name
+                for name in deck_document["deck_order"]
+            ]
+        updated_bytes = _encode_document(deck_document, location.file_path, deck_newline)
+        return _commit_writes(
+            expected_bytes={location.file_path: deck_snapshot.content},
+            new_contents={location.file_path: updated_bytes},
+            deck_index=deck_index,
+            card_index=current_card_index,
+            label=f"rename deck '{old_name}'",
+        )
+
+    expected_bytes: dict[Path, bytes | None] = {location.file_path: deck_snapshot.content}
+    new_contents: dict[Path, bytes | None] = {
+        location.file_path: _encode_document(deck_document, location.file_path, deck_newline)
+    }
+
+    root_snapshot = sources.snapshots[root_path]
+    _verify_snapshot(root_snapshot)
+    root_text = root_snapshot.content.decode("utf-8")
+    root_document = tomlkit.parse(root_text)
+    if "deck_order" in root_document and old_name in root_document["deck_order"]:
+        root_document["deck_order"] = [
+            clean_name if name == old_name else name
+            for name in root_document["deck_order"]
+        ]
+        expected_bytes[root_path] = root_snapshot.content
+        new_contents[root_path] = _encode_document(
+            root_document,
+            root_path,
+            _detect_newline(root_text),
+        )
+
+    return _commit_writes(
+        expected_bytes=expected_bytes,
+        new_contents=new_contents,
+        deck_index=deck_index,
+        card_index=current_card_index,
+        label=f"rename deck '{old_name}'",
+    )
+
+
 def apply_undo(entry: UndoEntry) -> None:
     """Restore every file touched by ``entry`` if none changed externally.
 

@@ -420,6 +420,7 @@ class TextPrompt(QWidget):
         placeholder: str,
         on_submit: Callable[[str], str | None],
         on_cancel: Callable[[], None],
+        initial_value: str = "",
     ):
         """Create, show, and focus a single-line prompt over ``parent``.
 
@@ -435,13 +436,15 @@ class TextPrompt(QWidget):
             Handler called on ``Enter``; returns an error message or ``None``.
         on_cancel : Callable[[], None]
             Handler called on ``Esc`` or outside click.
+        initial_value : str, optional
+            Pre-populated text value (for example when renaming a deck).
         """
         super().__init__(parent)
         self.theme = theme
         self.placeholder = placeholder
         self.on_submit = on_submit
         self.on_cancel = on_cancel
-        self.value = ""
+        self.value = initial_value
         self.error_text = ""
 
         self.setFocusPolicy(Qt.StrongFocus)

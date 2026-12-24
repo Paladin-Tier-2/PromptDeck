@@ -16,6 +16,7 @@ from promptdeck.storage import (
     create_deck,
     load_archived_cards,
     move_card,
+    rename_deck,
     restore_archived_card,
     save_edited_card,
     scan_sources,
@@ -446,6 +447,24 @@ class StorageTests(unittest.TestCase):
             self.assertEqual([d.name for d in load_decks(single)], ["One", "Two"])
             apply_undo(undo_single)
             self.assertEqual(single.read_text(encoding="utf-8"), before)
+
+    def test_rename_deck_updates_deck_order_and_undoes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file = self.make_multi_file_config(root)
+            decks_root = root / "decks.toml"
+            swap_decks(decks_root, scan_sources(decks_root), 0, 1)
+            self.assertEqual([d.name for d in load_app_config(cfg_file).decks], ["Solo", "AI"])
+
+            undo = rename_deck(decks_root, scan_sources(decks_root), 0, "Personal")
+            self.assertEqual([d.name for d in load_app_config(cfg_file).decks], ["Personal", "AI"])
+            self.assertIn("Personal", decks_root.read_text(encoding="utf-8"))
+
+            with self.assertRaisesRegex(StorageError, "already exists"):
+                rename_deck(decks_root, scan_sources(decks_root), 0, "ai")
+
+            apply_undo(undo)
+            self.assertEqual([d.name for d in load_app_config(cfg_file).decks], ["Solo", "AI"])
 
 
 if __name__ == "__main__":

@@ -657,6 +657,21 @@ class CardManagementTests(unittest.TestCase):
             self.assertEqual(widget.deck.name, "AI")
             self.assertFalse((root / "decks" / "research.toml").exists())
 
+            # F2 renames the active deck and Ctrl+Z restores the original name.
+            send_key(widget, Qt.Key_F2)
+            rename_prompt = widget.active_modal
+            self.assertIsInstance(rename_prompt, TextPrompt)
+            self.assertEqual(rename_prompt.value, "AI")
+            rename_prompt.value = "Prompts"
+            send_key(rename_prompt, Qt.Key_Return)
+            self.app.processEvents()
+            self.assertIsNone(widget.active_modal)
+            self.assertEqual(widget.deck.name, "Prompts")
+            self.assertEqual(load_app_config(cfg_file).decks[0].name, "Prompts")
+
+            send_key(widget, Qt.Key_Z, "z", Qt.ControlModifier)
+            self.assertEqual(widget.deck.name, "AI")
+
     def test_opening_modals_while_active_does_not_close_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
