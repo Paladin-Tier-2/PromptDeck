@@ -616,12 +616,14 @@ class CardManagementTests(unittest.TestCase):
             self.assertEqual(widget.deck_index, 0)
             self.assertEqual([d.name for d in load_app_config(cfg_file).decks], ["AI", "Code"])
 
-    def test_ctrl_t_creates_new_deck_with_first_card_and_undoes(self):
+    def test_ctrl_t_creates_empty_deck_and_ctrl_o_opens_source_toml(self):
+        from unittest.mock import patch
         from promptdeck.selector import TextPrompt
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             widget, cfg_file = self.make_overlay(root)
+            widget.editor = "zed"
             widget.show()
             widget.has_been_active = True
 
@@ -635,24 +637,39 @@ class CardManagementTests(unittest.TestCase):
             self.assertIn("already exists", prompt.error_text)
             self.assertIs(widget.active_modal, prompt)
 
-            # Valid deck name transitions directly into the first-card editor.
+            # Valid deck name creates an empty deck immediately without forcing a card.
             prompt.value = "Research"
             send_key(prompt, Qt.Key_Return)
             self.app.processEvents()
+
+            self.assertIsNone(widget.active_modal)
+            self.assertEqual(widget.deck.name, "Research")
+            self.assertEqual(widget.deck.cards, [])
+            self.assertTrue((root / "decks" / "research.toml").is_file())
+            self.assertIn("Research", [d.name for d in load_app_config(cfg_file).decks])
+
+            # Ctrl+O launches the configured editor on the active deck's TOML file.
+            with patch("promptdeck.app.subprocess.Popen") as popen:
+                send_key(widget, Qt.Key_O, "o", Qt.ControlModifier)
+                popen.assert_called_once_with(
+                    ["zed", str((root / "decks" / "research.toml").resolve())],
+                    start_new_session=True,
+                )
+
+            # Ctrl+N adds a first card cleanly to the empty deck.
+            widget.show()
+            send_key(widget, Qt.Key_N, "n", Qt.ControlModifier)
             editor = widget.active_modal
             self.assertIsInstance(editor, CardEditorOverlay)
             editor.title_edit.setText("Paper")
             editor.body_edit.setPlainText("Summarize key results.")
             send_key(editor.body_edit, Qt.Key_S, "s", Qt.ControlModifier)
             self.app.processEvents()
-
-            self.assertIsNone(widget.active_modal)
-            self.assertEqual(widget.deck.name, "Research")
             self.assertEqual(widget.card.title, "Paper")
-            self.assertTrue((root / "decks" / "research.toml").is_file())
-            self.assertIn("Research", [d.name for d in load_app_config(cfg_file).decks])
 
-            # Ctrl+Z removes the created deck file and returns to AI.
+            # Undo card creation, then undo deck creation to remove the file cleanly.
+            send_key(widget, Qt.Key_Z, "z", Qt.ControlModifier)
+            self.assertEqual(widget.deck.cards, [])
             send_key(widget, Qt.Key_Z, "z", Qt.ControlModifier)
             self.assertEqual(widget.deck.name, "AI")
             self.assertFalse((root / "decks" / "research.toml").exists())

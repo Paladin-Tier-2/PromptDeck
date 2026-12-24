@@ -106,12 +106,15 @@ class AppConfig:
         Resolved appearance settings.
     decks : list[Deck]
         All decks loaded from ``deck_source``.
+    editor : str
+        Command used by ``Ctrl+O`` to open source TOML files, or ``"system"``.
     """
 
     path: Path
     deck_source: Path
     appearance: Appearance
     decks: list[Deck]
+    editor: str = "system"
 
 
 def config_dir() -> Path:
@@ -222,6 +225,10 @@ def load_app_config(path: Path) -> AppConfig:
         if not valid_color(value):
             raise DeckConfigError(f"appearance.{key} must be 'system' or #RRGGBB")
 
+    editor = data.get("editor", "system")
+    if not isinstance(editor, str) or not editor.strip():
+        raise DeckConfigError(f"'editor' must be non-empty text in {path}")
+
     deck_source = (path.parent / source_name).resolve()
     appearance = Appearance(**colors)
     decks = load_decks(deck_source)
@@ -231,6 +238,7 @@ def load_app_config(path: Path) -> AppConfig:
         deck_source=deck_source,
         appearance=appearance,
         decks=decks,
+        editor=editor.strip(),
     )
 
 
@@ -431,11 +439,6 @@ def _parse_decks(raw_decks: object, path: Path) -> list[Deck]:
         if not isinstance(card_data_list, list):
             message = f"'cards' must be a list for deck '{deck_name}' in {path}"
             raise DeckConfigError(message)
-
-        if not card_data_list:
-            raise DeckConfigError(
-                f"Deck '{deck_name}' needs at least one card in {path}"
-            )
 
         cards: list[Card] = []
         for card_index, card_data in enumerate(card_data_list, start=1):

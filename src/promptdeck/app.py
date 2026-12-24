@@ -2,6 +2,7 @@
 
 import math
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -213,6 +214,7 @@ class PromptDeck(QWidget):
         self.config_path = config.path
         self.deck_source = config.deck_source
         self.decks = config.decks
+        self.editor = config.editor
         self.sources: LoadedSources | None = None
         self.undo_stack: list[UndoEntry] = []
         self.active_modal: QWidget | None = None
@@ -299,6 +301,7 @@ class PromptDeck(QWidget):
         try:
             config = load_app_config(self.config_path)
             self.deck_source = config.deck_source
+            self.editor = config.editor
             self.sources = scan_sources(self.deck_source)
             self.decks = self.sources.decks
             palette = QApplication.palette()
@@ -384,7 +387,10 @@ class PromptDeck(QWidget):
         None
         """
         self.deck_index = max(0, min(len(self.decks) - 1, self.deck_index))
-        self.card_index = max(0, min(len(self.deck.cards) - 1, self.card_index))
+        if self.deck.cards:
+            self.card_index = max(0, min(len(self.deck.cards) - 1, self.card_index))
+        else:
+            self.card_index = 0
 
     def _reload_sources(
         self,
@@ -477,7 +483,7 @@ class PromptDeck(QWidget):
         -------
         None
         """
-        if self.embedded or self.deck_finder_open:
+        if self.embedded or self.deck_finder_open or not self.deck.cards:
             return
         try:
             self._ensure_sources()
@@ -567,7 +573,7 @@ class PromptDeck(QWidget):
         )
 
     def open_new_deck_prompt(self) -> None:
-        """Prompt for a new deck name, then open the editor for its first card.
+        """Prompt for a new deck name and create an empty deck immediately.
 
         Returns
         -------
@@ -591,52 +597,32 @@ class PromptDeck(QWidget):
             if any(deck.name.casefold() == clean_name.casefold() for deck in self.decks):
                 return f"Deck '{clean_name}' already exists"
 
-            def save_first_card(title: str, key: str, body: str) -> str | None:
-                try:
-                    sources = self.sources or self._ensure_sources()
-                    undo = create_deck(
-                        self.deck_source,
-                        sources,
-                        clean_name,
-                        title,
-                        key,
-                        body,
+            try:
+                sources = self.sources or self._ensure_sources()
+                undo = create_deck(self.deck_source, sources, clean_name)
+                self.undo_stack.append(
+                    replace(
+                        undo,
+                        deck_index=origin_deck_index,
+                        card_index=origin_card_index,
                     )
-                    self.undo_stack.append(
-                        replace(
-                            undo,
-                            deck_index=origin_deck_index,
-                            card_index=origin_card_index,
-                        )
-                    )
-                    self._reload_sources()
-                    new_index = next(
-                        (
-                            index
-                            for index, deck in enumerate(self.decks)
-                            if deck.name == clean_name
-                        ),
-                        len(self.decks) - 1,
-                    )
-                    self.deck_index = new_index
-                    self.card_index = 0
-                    self._close_modal()
-                    self._notify(f"Created deck '{clean_name}'")
-                    return None
-                except Exception as exc:
-                    return str(exc)
-
-            self._close_modal()
-            self.active_modal = CardEditorOverlay(
-                self,
-                self.theme,
-                self.rich_text,
-                on_save=save_first_card,
-                on_cancel=self._close_modal,
-                focus_title=True,
-                body_size=self.card_body_font_size(),
-            )
-            return None
+                )
+                self._reload_sources()
+                new_index = next(
+                    (
+                        index
+                        for index, deck in enumerate(self.decks)
+                        if deck.name == clean_name
+                    ),
+                    len(self.decks) - 1,
+                )
+                self.deck_index = new_index
+                self.card_index = 0
+                self._close_modal()
+                self._notify(f"Created deck '{clean_name}'")
+                return None
+            except Exception as exc:
+                return str(exc)
 
         self._close_modal()
         self.active_modal = TextPrompt(
@@ -646,6 +632,40 @@ class PromptDeck(QWidget):
             on_submit=submit_name,
             on_cancel=self._close_modal,
         )
+
+    def open_source_in_editor(self) -> None:
+        """Open the active deck's source TOML file in the configured editor.
+
+        Uses ``config.toml``'s ``editor`` value when set (for example ``"zed"``),
+        otherwise falls back to ``$VISUAL``, ``$EDITOR``, or ``xdg-open``.
+
+        Returns
+        -------
+        None
+        """
+        if self.embedded or self.deck_finder_open:
+            return
+        try:
+            sources = self._ensure_sources()
+            source_path = sources.deck_locations[self.deck_index].file_path
+            editor_setting = self.editor.strip()
+
+            if editor_setting and editor_setting != "system":
+                command = [*shlex.split(editor_setting), str(source_path)]
+                subprocess.Popen(command, start_new_session=True)
+            elif IS_WINDOWS:
+                os.startfile(str(source_path))
+            else:
+                env_editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+                if env_editor:
+                    command = [*shlex.split(env_editor), str(source_path)]
+                else:
+                    command = ["xdg-open", str(source_path)]
+                subprocess.Popen(command, start_new_session=True)
+
+            self.close()
+        except Exception as exc:
+            self._notify(f"Open failed: {exc}", error=True, timeout_ms=4500)
 
     def open_rename_deck_prompt(self) -> None:
         """Open a single-line prompt pre-filled with the active deck name.
@@ -707,7 +727,7 @@ class PromptDeck(QWidget):
         -------
         None
         """
-        if self.embedded or self.deck_finder_open:
+        if self.embedded or self.deck_finder_open or not self.deck.cards:
             return
         try:
             sources = self._ensure_sources()
@@ -726,7 +746,7 @@ class PromptDeck(QWidget):
         -------
         None
         """
-        if self.embedded or self.deck_finder_open:
+        if self.embedded or self.deck_finder_open or not self.deck.cards:
             return
         if len(self.decks) < 2:
             self._notify("No other decks")
@@ -1219,6 +1239,9 @@ class PromptDeck(QWidget):
             if key == Qt.Key_K:
                 self.open_keybindings()
                 return
+            if key == Qt.Key_O:
+                self.open_source_in_editor()
+                return
             return
 
         if mods & Qt.AltModifier:
@@ -1514,6 +1537,8 @@ class PromptDeck(QWidget):
             Number of card positions to move. Positive moves forward;
             negative moves backward.
         """
+        if not self.deck.cards:
+            return
         last_card_index = len(self.deck.cards) - 1
         self.card_index = max(0, min(last_card_index, self.card_index + delta))
         self.status = ""
@@ -1537,6 +1562,8 @@ class PromptDeck(QWidget):
 
     def copy_selected(self):
         """Copy the selected card body to the system clipboard."""
+        if not self.deck.cards:
+            return
         text = self.card.body
 
         try:
@@ -1735,13 +1762,23 @@ class PromptDeck(QWidget):
             )
 
     def draw_cards(self, painter: QPainter):
-        """Draw all cards for the active deck.
+        """Draw all cards for the active deck, or an empty-deck hint.
 
         Parameters
         ----------
         painter : QPainter
             Painter used to draw on the widget.
         """
+        if not self.deck.cards:
+            painter.setFont(QFont("Inter", 15, QFont.Normal))
+            painter.setPen(self.theme.alpha(self.theme.text, 165))
+            painter.drawText(
+                self.rect(),
+                Qt.AlignCenter,
+                "Empty deck  ·  Ctr+N to add a card",
+            )
+            return
+
         for index, card_rect in enumerate(self._card_slot_rects()):
             self.draw_card(painter, index, card_rect)
 

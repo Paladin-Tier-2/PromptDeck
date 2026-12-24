@@ -28,6 +28,7 @@ KEYBINDING_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("New", "Ctr+N"),
             ("New deck", "Ctr+T"),
             ("Rename deck", "F2"),
+            ("Open TOML", "Ctr+O"),
             ("From clipboard", "Ctr+⇧+N"),
             ("Archive", "Ctr+D"),
             ("Restore", "Ctr+R"),

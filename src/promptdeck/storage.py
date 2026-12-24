@@ -728,6 +728,12 @@ def _insert_card_into_deck(deck, card_item, card_index: int | None) -> None:
     -------
     None
     """
+    import tomlkit
+    from tomlkit.items import Array
+
+    if "cards" not in deck or (isinstance(deck["cards"], Array) and len(deck["cards"]) == 0):
+        deck["cards"] = tomlkit.aot()
+
     cards = deck["cards"]
     adapted_card = _adapt_card_container(card_item, cards)
     if card_index is None or card_index >= len(cards):
@@ -1197,7 +1203,14 @@ def create_card(
     raw_text = snapshot.content.decode("utf-8")
     newline = _detect_newline(raw_text)
     document = tomlkit.parse(raw_text)
-    cards = document["decks"][deck_location.deck_index]["cards"]
+    deck_table = document["decks"][deck_location.deck_index]
+    from tomlkit.items import Array
+
+    if "cards" not in deck_table or (
+        isinstance(deck_table["cards"], Array) and len(deck_table["cards"]) == 0
+    ):
+        deck_table["cards"] = tomlkit.aot()
+    cards = deck_table["cards"]
     cards.append(_build_card_item(cards, clean_title, key, clean_body, newline))
 
     updated_bytes = _encode_document(document, deck_location.file_path, newline)
@@ -1745,11 +1758,11 @@ def create_deck(
     deck_source: Path,
     sources: LoadedSources,
     deck_name: str,
-    title: str,
-    key: str,
-    body: str,
+    title: str = "",
+    key: str = "",
+    body: str = "",
 ) -> UndoEntry:
-    """Create a new deck with its first card atomically.
+    """Create a new deck atomically, optionally with an initial card.
 
     For multi-file configs using ``include = ["decks/*.toml"]``, writes a new
     TOML file inside that directory (and appends the deck name to ``deck_order``
@@ -1764,12 +1777,12 @@ def create_deck(
         Scanned deck tree and file snapshots.
     deck_name : str
         Display name for the new deck.
-    title : str
-        Title of the deck's initial card.
-    key : str
+    title : str, optional
+        Title of an optional initial card.
+    key : str, optional
         Optional single-character shortcut for the initial card.
-    body : str
-        Markdown prompt body of the initial card.
+    body : str, optional
+        Markdown prompt body of an optional initial card.
 
     Returns
     -------
@@ -1779,8 +1792,8 @@ def create_deck(
     Raises
     ------
     StorageError
-        If ``deck_name``, ``title``, or ``body`` is empty, or if a deck with
-        the same name already exists.
+        If ``deck_name`` is empty, already exists, or only one of ``title``/``body``
+        is provided.
     ExternalModificationError
         If ``deck_source`` changed externally since ``sources`` was loaded.
     """
@@ -1792,7 +1805,12 @@ def create_deck(
     if any(deck.name.casefold() == clean_name.casefold() for deck in sources.decks):
         raise StorageError(f"Deck '{clean_name}' already exists")
 
-    clean_title, clean_body = _validate_card_inputs(title, body)
+    has_initial_card = bool(title.strip() or body.strip())
+    clean_title = ""
+    clean_body = ""
+    if has_initial_card:
+        clean_title, clean_body = _validate_card_inputs(title, body)
+
     root_path = deck_source.expanduser().resolve()
     root_snapshot = sources.snapshots[root_path]
     _verify_snapshot(root_snapshot)
@@ -1804,9 +1822,12 @@ def create_deck(
 
     new_deck = tomlkit.table()
     new_deck["name"] = clean_name
-    cards_aot = tomlkit.aot()
-    cards_aot.append(_build_card_item(cards_aot, clean_title, key, clean_body, root_newline))
-    new_deck["cards"] = cards_aot
+    if has_initial_card:
+        cards_aot = tomlkit.aot()
+        cards_aot.append(_build_card_item(cards_aot, clean_title, key, clean_body, root_newline))
+        new_deck["cards"] = cards_aot
+    else:
+        new_deck["cards"] = tomlkit.array()
 
     new_file = _resolve_new_deck_file(root_path, include_patterns, clean_name)
     if new_file is not None:
