@@ -16,6 +16,7 @@ follows the same safety contract:
 import glob
 import hashlib
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1688,6 +1689,168 @@ def swap_decks(
         deck_index=first_index,
         card_index=current_card_index,
         label=f"swap deck '{deck_name}'",
+    )
+
+
+def _slugify_deck_name(name: str) -> str:
+    """Convert a deck name into a clean lowercase filename stem.
+
+    Parameters
+    ----------
+    name : str
+        Human-readable deck name.
+
+    Returns
+    -------
+    str
+        ASCII slug suitable for ``<slug>.toml``, falling back to ``"deck"``.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    return slug or "deck"
+
+
+def _resolve_new_deck_file(root_path: Path, include_patterns: list[str], deck_name: str) -> Path | None:
+    """Pick a non-colliding TOML path inside the first ``*.toml`` include directory.
+
+    Parameters
+    ----------
+    root_path : Path
+        Resolved root deck TOML file (``decks.toml``).
+    include_patterns : list[str]
+        Include glob patterns read from ``root_path``.
+    deck_name : str
+        Name of the new deck used to generate a readable filename.
+
+    Returns
+    -------
+    Path or None
+        New file path inside an included directory, or ``None`` if ``root_path``
+        does not use ``*.toml`` directory includes.
+    """
+    for pattern in include_patterns:
+        if pattern.endswith("/*.toml") and "*" not in pattern[:-7]:
+            directory = (root_path.parent / pattern[:-7]).resolve()
+            stem = _slugify_deck_name(deck_name)
+            candidate = directory / f"{stem}.toml"
+            suffix = 2
+            while candidate.exists():
+                candidate = directory / f"{stem}-{suffix}.toml"
+                suffix += 1
+            return candidate
+
+    return None
+
+
+def create_deck(
+    deck_source: Path,
+    sources: LoadedSources,
+    deck_name: str,
+    title: str,
+    key: str,
+    body: str,
+) -> UndoEntry:
+    """Create a new deck with its first card atomically.
+
+    For multi-file configs using ``include = ["decks/*.toml"]``, writes a new
+    TOML file inside that directory (and appends the deck name to ``deck_order``
+    if present). For single-file configs, appends a new ``[[decks]]`` table to
+    ``deck_source``.
+
+    Parameters
+    ----------
+    deck_source : Path
+        Root deck TOML file (``decks.toml`` or direct deck file).
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    deck_name : str
+        Display name for the new deck.
+    title : str
+        Title of the deck's initial card.
+    key : str
+        Optional single-character shortcut for the initial card.
+    body : str
+        Markdown prompt body of the initial card.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record removing the new deck file or reverting ``deck_source``.
+
+    Raises
+    ------
+    StorageError
+        If ``deck_name``, ``title``, or ``body`` is empty, or if a deck with
+        the same name already exists.
+    ExternalModificationError
+        If ``deck_source`` changed externally since ``sources`` was loaded.
+    """
+    import tomlkit
+
+    clean_name = deck_name.strip()
+    if not clean_name:
+        raise StorageError("Deck name cannot be empty")
+    if any(deck.name.casefold() == clean_name.casefold() for deck in sources.decks):
+        raise StorageError(f"Deck '{clean_name}' already exists")
+
+    clean_title, clean_body = _validate_card_inputs(title, body)
+    root_path = deck_source.expanduser().resolve()
+    root_snapshot = sources.snapshots[root_path]
+    _verify_snapshot(root_snapshot)
+
+    root_text = root_snapshot.content.decode("utf-8")
+    root_newline = _detect_newline(root_text)
+    root_data = _read_toml(root_path)
+    include_patterns = _include_patterns(root_data.get("include", []), root_path)
+
+    new_deck = tomlkit.table()
+    new_deck["name"] = clean_name
+    cards_aot = tomlkit.aot()
+    cards_aot.append(_build_card_item(cards_aot, clean_title, key, clean_body, root_newline))
+    new_deck["cards"] = cards_aot
+
+    new_file = _resolve_new_deck_file(root_path, include_patterns, clean_name)
+    if new_file is not None:
+        deck_doc = tomlkit.document()
+        decks_aot = tomlkit.aot()
+        decks_aot.append(new_deck)
+        deck_doc["decks"] = decks_aot
+        deck_bytes = _encode_document(deck_doc, new_file, root_newline)
+
+        expected_bytes: dict[Path, bytes | None] = {new_file: None}
+        new_contents: dict[Path, bytes | None] = {new_file: deck_bytes}
+
+        root_doc = tomlkit.parse(root_text)
+        if "deck_order" in root_doc:
+            order = list(root_doc["deck_order"])
+            if clean_name not in order:
+                order.append(clean_name)
+            root_doc["deck_order"] = order
+            expected_bytes[root_path] = root_snapshot.content
+            new_contents[root_path] = _encode_document(root_doc, root_path, root_newline)
+
+        return _commit_writes(
+            expected_bytes=expected_bytes,
+            new_contents=new_contents,
+            deck_index=0,
+            card_index=0,
+            label=f"create deck '{clean_name}'",
+        )
+
+    root_doc = tomlkit.parse(root_text)
+    _insert_deck_into_document(root_doc, new_deck, len(sources.decks))
+    if "deck_order" in root_doc:
+        order = list(root_doc["deck_order"])
+        if clean_name not in order:
+            order.append(clean_name)
+        root_doc["deck_order"] = order
+
+    updated_root = _encode_document(root_doc, root_path, root_newline)
+    return _commit_writes(
+        expected_bytes={root_path: root_snapshot.content},
+        new_contents={root_path: updated_root},
+        deck_index=0,
+        card_index=0,
+        label=f"create deck '{clean_name}'",
     )
 
 

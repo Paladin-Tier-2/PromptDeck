@@ -13,6 +13,7 @@ from promptdeck.storage import (
     archive_card,
     archive_path_for,
     create_card,
+    create_deck,
     load_archived_cards,
     move_card,
     restore_archived_card,
@@ -407,6 +408,44 @@ class StorageTests(unittest.TestCase):
                 )
             with self.assertRaisesRegex(StorageError, "duplicate names"):
                 swap_decks(dup_root, scan_sources(dup_root), 0, 1)
+
+    def test_create_deck_multi_file_single_file_and_undo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file = self.make_multi_file_config(root)
+            decks_root = root / "decks.toml"
+
+            # Multi-file include setup creates decks/notes.toml and deletes it on undo.
+            undo = create_deck(
+                decks_root,
+                scan_sources(decks_root),
+                deck_name="Notes",
+                title="First note",
+                key="N",
+                body="Remember this.",
+            )
+            created_file = root / "decks" / "notes.toml"
+            self.assertTrue(created_file.is_file())
+            self.assertIn("Notes", [d.name for d in load_app_config(cfg_file).decks])
+
+            with self.assertRaisesRegex(StorageError, "already exists"):
+                create_deck(decks_root, scan_sources(decks_root), "notes", "T", "", "B")
+
+            apply_undo(undo)
+            self.assertFalse(created_file.exists())
+            self.assertNotIn("Notes", [d.name for d in load_app_config(cfg_file).decks])
+
+            # Single-file config appends [[decks]] directly and reverts cleanly on undo.
+            single = root / "single.toml"
+            single.write_text(
+                '[[decks]]\nname = "One"\n[[decks.cards]]\ntitle = "A"\nbody = "1"\n',
+                encoding="utf-8",
+            )
+            before = single.read_text(encoding="utf-8")
+            undo_single = create_deck(single, scan_sources(single), "Two", "B", "", "2")
+            self.assertEqual([d.name for d in load_decks(single)], ["One", "Two"])
+            apply_undo(undo_single)
+            self.assertEqual(single.read_text(encoding="utf-8"), before)
 
 
 if __name__ == "__main__":
