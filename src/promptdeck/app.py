@@ -8,7 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QEvent, QRectF, QSocketNotifier, QTimer, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, QRectF, QSocketNotifier, QTimer, QVariantAnimation, Qt
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -47,6 +47,7 @@ from .storage import (
 )
 
 IS_WINDOWS = sys.platform == "win32"
+SWAP_ANIMATION_MS = 160
 
 
 @dataclass(frozen=True)
@@ -233,6 +234,9 @@ class PromptDeck(QWidget):
         self.server_socket = None
         self.server_notifier = None
         self.rich_text = RichTextCache()
+        self._swap_animation: QVariantAnimation | None = None
+        self._swap_pair: tuple[int, int] | None = None
+        self._swap_progress = 1.0
 
         if embedded:
             self.setFocusPolicy(Qt.NoFocus)
@@ -392,6 +396,7 @@ class PromptDeck(QWidget):
         -------
         None
         """
+        self._stop_swap_animation()
         self.sources = scan_sources(self.deck_source)
         self.decks = self.sources.decks
         if deck_index is not None:
@@ -721,8 +726,79 @@ class PromptDeck(QWidget):
             on_close=self._close_modal,
         )
 
+    def _stop_swap_animation(self) -> None:
+        """Stop any in-flight card-swap animation immediately.
+
+        Returns
+        -------
+        None
+        """
+        if self._swap_animation is not None:
+            self._swap_animation.stop()
+            self._swap_animation.deleteLater()
+            self._swap_animation = None
+        self._swap_pair = None
+        self._swap_progress = 1.0
+
+    def _start_swap_animation(self, previous_index: int, target_index: int) -> None:
+        """Animate two swapped cards gliding into their new grid slots.
+
+        Parameters
+        ----------
+        previous_index : int
+            Original slot of the selected card (now holding the displaced card).
+        target_index : int
+            Destination slot of the selected card.
+
+        Returns
+        -------
+        None
+        """
+        self._stop_swap_animation()
+        self._swap_pair = (previous_index, target_index)
+        self._swap_progress = 0.0
+
+        animation = QVariantAnimation(self)
+        animation.setDuration(SWAP_ANIMATION_MS)
+        animation.setStartValue(0.0)
+        animation.setEndValue(1.0)
+        animation.setEasingCurve(QEasingCurve.OutCubic)
+        animation.valueChanged.connect(self._on_swap_animation_step)
+        animation.finished.connect(self._on_swap_animation_finished)
+        self._swap_animation = animation
+        animation.start()
+
+    def _on_swap_animation_step(self, value: float) -> None:
+        """Advance card-swap interpolation progress and repaint.
+
+        Parameters
+        ----------
+        value : float
+            Eased animation progress in ``[0.0, 1.0]``.
+
+        Returns
+        -------
+        None
+        """
+        self._swap_progress = float(value)
+        self.update()
+
+    def _on_swap_animation_finished(self) -> None:
+        """Clear swap animation state once both cards reach their final slots.
+
+        Returns
+        -------
+        None
+        """
+        self._swap_pair = None
+        self._swap_progress = 1.0
+        if self._swap_animation is not None:
+            self._swap_animation.deleteLater()
+            self._swap_animation = None
+        self.update()
+
     def swap_selected_card(self, delta: int) -> None:
-        """Swap the selected card with a grid neighbor and follow it.
+        """Swap the selected card with a grid neighbor and animate the exchange.
 
         Parameters
         ----------
@@ -737,15 +813,17 @@ class PromptDeck(QWidget):
         if self.embedded or self.deck_finder_open:
             return
 
-        target_index = self.card_index + delta
+        previous_index = self.card_index
+        target_index = previous_index + delta
         if not (0 <= target_index < len(self.deck.cards)):
             return
 
         try:
             sources = self._ensure_sources()
-            undo = swap_cards(sources, self.deck_index, self.card_index, target_index)
+            undo = swap_cards(sources, self.deck_index, previous_index, target_index)
             self.undo_stack.append(undo)
             self._reload_sources(self.deck_index, target_index)
+            self._start_swap_animation(previous_index, target_index)
         except Exception as exc:
             self._notify(str(exc), error=True, timeout_ms=4500)
 
@@ -1206,6 +1284,7 @@ class PromptDeck(QWidget):
             Signed deck offset. ``1`` moves to the next deck and ``-1``
             moves to the previous deck.
         """
+        self._stop_swap_animation()
         requested_index = self.deck_index + direction
         self.deck_index = requested_index % len(self.decks)
         self.card_index = 0
@@ -1391,7 +1470,7 @@ class PromptDeck(QWidget):
             )
 
     def draw_cards(self, painter: QPainter):
-        """Draw all cards for the active deck.
+        """Draw all cards for the active deck, interpolating any active swap.
 
         Parameters
         ----------
@@ -1408,14 +1487,45 @@ class PromptDeck(QWidget):
         tile_w = (self.width() - margin_x * 2 - gap * (columns - 1)) / columns
         tile_h = (self.height() - margin_y * 2 - gap * (rows - 1)) / rows
 
-        for index in range(count):
-            row = index // columns
-            column = index % columns
-            x = margin_x + column * (tile_w + gap)
-            y = margin_y + row * (tile_h + gap)
+        slot_rects = [
+            QRectF(
+                margin_x + (index % columns) * (tile_w + gap),
+                margin_y + (index // columns) * (tile_h + gap),
+                tile_w,
+                tile_h,
+            )
+            for index in range(count)
+        ]
 
-            card_rect = QRectF(x, y, tile_w, tile_h)
-            self.draw_card(painter, index, card_rect)
+        animated_rects: dict[int, QRectF] = {}
+        draw_order = list(range(count))
+
+        if self._swap_pair is not None:
+            previous_index, target_index = self._swap_pair
+            if 0 <= previous_index < count and 0 <= target_index < count:
+                progress = self._swap_progress
+                prev_rect = slot_rects[previous_index]
+                target_rect = slot_rects[target_index]
+                # Slide the selected card from its old slot to its new slot, and vice versa.
+                animated_rects[target_index] = QRectF(
+                    prev_rect.x() + (target_rect.x() - prev_rect.x()) * progress,
+                    prev_rect.y() + (target_rect.y() - prev_rect.y()) * progress,
+                    tile_w,
+                    tile_h,
+                )
+                animated_rects[previous_index] = QRectF(
+                    target_rect.x() + (prev_rect.x() - target_rect.x()) * progress,
+                    target_rect.y() + (prev_rect.y() - target_rect.y()) * progress,
+                    tile_w,
+                    tile_h,
+                )
+                # Paint the moving selected card on top so it physically glides over its neighbor.
+                draw_order = [
+                    index for index in range(count) if index not in (previous_index, target_index)
+                ] + [previous_index, target_index]
+
+        for index in draw_order:
+            self.draw_card(painter, index, animated_rects.get(index, slot_rects[index]))
 
     def grid_dimensions(self, count: int) -> tuple[int, int]:
         """Calculate a grid size for a number of cards.

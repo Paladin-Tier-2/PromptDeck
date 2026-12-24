@@ -572,13 +572,16 @@ class CardManagementTests(unittest.TestCase):
             self.assertEqual(widget.card_index, 0)
             self.assertEqual(widget.undo_stack, [])
 
-            # Alt+Right swaps Tone with Review and follows Tone to index 1.
+            # Alt+Right swaps Tone with Review, follows Tone to index 1, and starts glide animation.
             send_key(widget, Qt.Key_Right, "", Qt.AltModifier)
             self.assertEqual(widget.card_index, 1)
+            self.assertEqual(widget._swap_pair, (0, 1))
             self.assertEqual(
                 [c.title for c in widget.deck.cards],
                 ["Review", "Tone", "Third", "Fourth"],
             )
+            widget._on_swap_animation_finished()
+            self.assertIsNone(widget._swap_pair)
 
             # Alt+Down swaps across grid row (index 1 <-> index 3 in 2x2 grid).
             send_key(widget, Qt.Key_Down, "", Qt.AltModifier)
