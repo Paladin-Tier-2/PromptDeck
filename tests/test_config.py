@@ -71,6 +71,34 @@ class ConfigTests(unittest.TestCase):
             names = [deck.name for deck in load_decks(root / "decks.toml")]
             self.assertEqual(names, ["AI", "Solid State", "Microscopy", "Personal"])
 
+    def test_deck_order_reorders_globbed_decks_and_ignores_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parts = root / "parts"
+            parts.mkdir()
+            (root / "decks.toml").write_text(
+                'deck_order = ["Personal", "Removed", "AI"]\n'
+                'include = ["parts/*.toml"]\n',
+                encoding="utf-8",
+            )
+
+            for filename, name in (
+                ("00-ai.toml", "AI"),
+                ("10-code.toml", "Code"),
+                ("20-personal.toml", "Personal"),
+            ):
+                (parts / filename).write_text(
+                    f'[[decks]]\nname = "{name}"\n[[decks.cards]]\ntitle = "T"\nbody = "B"\n',
+                    encoding="utf-8",
+                )
+
+            names = [deck.name for deck in load_decks(root / "decks.toml")]
+            self.assertEqual(names, ["Personal", "AI", "Code"])
+
+            (root / "decks.toml").write_text('deck_order = "Personal"\n', encoding="utf-8")
+            with self.assertRaisesRegex(DeckConfigError, "deck_order"):
+                load_decks(root / "decks.toml")
+
     def test_rejects_invalid_accent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

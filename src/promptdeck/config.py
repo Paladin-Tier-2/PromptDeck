@@ -4,6 +4,9 @@ import glob
 import os
 import re
 import sys
+from collections import defaultdict, deque
+from collections.abc import Callable
+from typing import TypeVar
 
 try:
     import tomllib
@@ -85,6 +88,8 @@ APPEARANCE_COLOR_KEYS = (
     "card_border",
     "card_text",
 )
+
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -300,7 +305,9 @@ def load_decks(source: Path) -> list[Deck]:
     if not source.is_file():
         raise DeckConfigError(f"Configuration not found: {source}")
 
-    def load_recursive(path: Path, visited: set[Path]) -> list[Deck]:
+    root_deck_order: list[str] = []
+
+    def load_recursive(path: Path, visited: set[Path], is_root: bool = False) -> list[Deck]:
         """Load decks from one TOML file and its recursive includes.
 
         Parameters
@@ -309,6 +316,8 @@ def load_decks(source: Path) -> list[Deck]:
             TOML file currently being loaded.
         visited : set[Path]
             Resolved TOML paths that have already been loaded.
+        is_root : bool, optional
+            When ``True``, read optional top-level ``deck_order`` from ``path``.
 
         Returns
         -------
@@ -320,12 +329,17 @@ def load_decks(source: Path) -> list[Deck]:
         DeckConfigError
             If the file or one of its deck definitions is invalid.
         """
+        nonlocal root_deck_order
+
         path = path.resolve()
         if path in visited:
             return []
 
         visited.add(path)
         data = _read_toml(path)
+
+        if is_root:
+            root_deck_order = _deck_order(data.get("deck_order", []), path)
 
         decks = _parse_decks(data.get("decks", []), path)
         include_patterns = _include_patterns(data.get("include", []), path)
@@ -342,12 +356,12 @@ def load_decks(source: Path) -> list[Deck]:
         return decks
 
     visited: set[Path] = set()
-    decks = load_recursive(source, visited)
+    decks = load_recursive(source, visited, is_root=True)
 
     if not decks:
         raise DeckConfigError(f"No decks found in {source}")
 
-    return decks
+    return order_by_deck_names(decks, root_deck_order, lambda deck: deck.name)
 
 
 def _read_toml(path: Path) -> dict:
@@ -519,3 +533,85 @@ def _include_patterns(raw_patterns: object, path: Path) -> list[str]:
             raise DeckConfigError(f"'include' must be a list of paths in {path}")
 
     return raw_patterns
+
+
+def _deck_order(raw_order: object, path: Path) -> list[str]:
+    """Validate optional explicit deck ordering from a root deck TOML file.
+
+    Parameters
+    ----------
+    raw_order : object
+        Value read from the TOML ``deck_order`` key.
+    path : Path
+        Source file used in validation errors.
+
+    Returns
+    -------
+    list[str]
+        Ordered deck names.
+
+    Raises
+    ------
+    DeckConfigError
+        If ``deck_order`` is not a list of strings.
+    """
+    if not isinstance(raw_order, list):
+        raise DeckConfigError(f"'deck_order' must be a list of deck names in {path}")
+
+    for name in raw_order:
+        if not isinstance(name, str):
+            raise DeckConfigError(
+                f"'deck_order' must be a list of deck names in {path}"
+            )
+
+    return raw_order
+
+
+def order_by_deck_names(
+    items: list[_T],
+    deck_order: list[str],
+    get_name: Callable[[_T], str],
+) -> list[_T]:
+    """Reorder ``items`` stably according to ``deck_order``.
+
+    Names present in ``deck_order`` appear first in that order. Unknown or
+    deleted deck names are ignored, and any newly added decks not listed in
+    ``deck_order`` follow in their original discovery order.
+
+    Parameters
+    ----------
+    items : list[_T]
+        Decks or deck-aligned tuples collected during TOML traversal.
+    deck_order : list[str]
+        Desired deck names in display order.
+    get_name : Callable[[_T], str]
+        Function extracting the deck name from each item.
+
+    Returns
+    -------
+    list[_T]
+        Reordered copy of ``items`` preserving relative order for ties and
+        unlisted decks.
+    """
+    if not deck_order:
+        return list(items)
+
+    buckets: dict[str, deque[int]] = defaultdict(deque)
+    for index, item in enumerate(items):
+        buckets[get_name(item)].append(index)
+
+    ordered: list[_T] = []
+    used_indices: set[int] = set()
+
+    for name in deck_order:
+        bucket = buckets.get(name)
+        if bucket:
+            index = bucket.popleft()
+            ordered.append(items[index])
+            used_indices.add(index)
+
+    for index, item in enumerate(items):
+        if index not in used_indices:
+            ordered.append(item)
+
+    return ordered
