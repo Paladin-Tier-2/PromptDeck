@@ -486,7 +486,7 @@ class CardManagementTests(unittest.TestCase):
             painter = QPainter(snap)
             overlay.render(painter, QPoint(0, 0))
             painter.end()
-            rect = overlay._layout_metrics()[0]
+            rect = overlay.panel_rect()
             sample = snap.pixelColor(int(rect.center().x()), int(rect.bottom()) - 6)
             self.assertEqual(sample.rgb(), QColor(0, 0, 0).rgb())
 

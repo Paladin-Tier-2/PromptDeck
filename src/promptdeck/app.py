@@ -26,6 +26,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 from .config import AppConfig, Appearance, Card, Deck, load_app_config
 from .editor import CardEditorOverlay
 from .ipc import socket_path
+from .keybindings import KEYBINDING_GROUPS, KeybindingsOverlay
 from .rich_text import RichTextCache
 from .selector import QuickSelector, SelectorItem
 from .storage import (
@@ -45,57 +46,6 @@ from .storage import (
 
 IS_WINDOWS = sys.platform == "win32"
 
-KEYBINDING_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
-    (
-        "Navigation",
-        (
-            ("Select card", "1–9 / 0"),
-            ("Navigate", "↑ ↓ ← →"),
-            ("Jump to card", "A–Z"),
-            ("Copy", "Enter"),
-            ("Switch deck", "Tab / ⇧+Tab"),
-            ("Find deck", "/"),
-            ("Shortcuts", "Ctr+K"),
-            ("Close", "Esc"),
-        ),
-    ),
-    (
-        "Card management",
-        (
-            ("Edit", "Ctr+E"),
-            ("New", "Ctr+N"),
-            ("From clipboard", "Ctr+⇧+N"),
-            ("Archive", "Ctr+D"),
-            ("Restore", "Ctr+R"),
-            ("Move", "Ctr+M"),
-            ("Undo", "Ctr+Z"),
-        ),
-    ),
-    (
-        "Editing",
-        (
-            ("Save", "Ctr+S"),
-            ("Preview", "Ctr+P"),
-            ("Delete line", "Ctr+⇧+K"),
-            ("Move line", "Alt+↑/↓"),
-            ("Duplicate line", "Alt+⇧+↑/↓"),
-            ("Insert below", "Ctr+Enter"),
-            ("Insert above", "Ctr+⇧+Enter"),
-        ),
-    ),
-    (
-        "Text manipulation",
-        (
-            ("Jump word", "Alt+←/→"),
-            ("Select word", "Alt+⇧+←/→"),
-            ("Delete word", "Alt+⌫ / Del"),
-            ("Bold", "Ctr+B"),
-            ("Italic", "Ctr+I"),
-            ("Indent", "Tab"),
-            ("Unindent", "⇧+Tab"),
-        ),
-    ),
-)
 
 @dataclass(frozen=True)
 class ThemeColors:
@@ -227,132 +177,6 @@ class ThemeColors:
         result.setAlpha(opacity)
 
         return result
-
-class KeybindingsOverlay(QWidget):
-    """Centered read-only two-column keyboard shortcut reference."""
-
-    def __init__(self, parent: QWidget, theme: "ThemeColors", on_close):
-        super().__init__(parent)
-        self.theme = theme
-        self.on_close = on_close
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setGeometry(parent.rect())
-        self.show()
-        self.setFocus(Qt.ShortcutFocusReason)
-
-    def _layout_metrics(self):
-        margin_x = max(24.0, self.width() * 0.05)
-        margin_y = max(24.0, self.height() * 0.06)
-        avail_w = max(480.0, min(1240.0, self.width() - margin_x * 2.0))
-        avail_h = max(360.0, self.height() - margin_y * 2.0)
-        max_rows = max(len(rows) for _, rows in KEYBINDING_GROUPS)
-
-        # Pick the largest crisp font size that fits all 2x2 groups without scrolling.
-        base_pt = min(18, max(10, int(avail_h / 34.0)))
-        while base_pt > 10:
-            action_fm = QFontMetrics(QFont("Inter", base_pt, QFont.Normal))
-            header_fm = QFontMetrics(QFont("Inter", base_pt + 1, QFont.DemiBold))
-            row_h = action_fm.height() * 1.72
-            header_h = header_fm.height() * 1.65
-            pad_y = max(20.0, base_pt * 1.7)
-            group_gap = max(18.0, base_pt * 1.5)
-            need_h = pad_y * 2.0 + 2.0 * (header_h + max_rows * row_h) + group_gap
-            if need_h <= avail_h:
-                break
-            base_pt -= 1
-
-        action_font = QFont("Inter", base_pt, QFont.Normal)
-        key_font = QFont("Inter", max(10, base_pt - 1), QFont.Normal)
-        header_font = QFont("Inter", base_pt + 1, QFont.DemiBold)
-        action_fm = QFontMetrics(action_font)
-        key_fm = QFontMetrics(key_font)
-        header_fm = QFontMetrics(header_font)
-
-        row_h = action_fm.height() * 1.72
-        header_h = header_fm.height() * 1.65
-        pad_y = max(20.0, base_pt * 1.7)
-        pad_x = max(28.0, base_pt * 2.1)
-        group_gap = max(18.0, base_pt * 1.5)
-        col_gap = max(32.0, base_pt * 2.5)
-        height = pad_y * 2.0 + 2.0 * (header_h + max_rows * row_h) + group_gap
-
-        min_col_w = 0.0
-        for title, rows in KEYBINDING_GROUPS:
-            min_col_w = max(min_col_w, header_fm.horizontalAdvance(title))
-            for action, keys in rows:
-                pair_w = action_fm.horizontalAdvance(action) + 32.0 + key_fm.horizontalAdvance(keys)
-                min_col_w = max(min_col_w, pair_w)
-        natural_w = pad_x * 2.0 + col_gap + 2.0 * min_col_w
-        width = min(avail_w, max(natural_w, min(avail_w, height * 1.62)))
-        col_w = (width - pad_x * 2.0 - col_gap) * 0.5
-
-        rect = QRectF((self.width() - width) * 0.5, (self.height() - height) * 0.5, width, height)
-        return rect, col_w, col_gap, pad_x, pad_y, group_gap, header_h, row_h, header_font, action_font, key_font
-
-    def keyPressEvent(self, event) -> None:
-        key = event.key()
-        mods = event.modifiers()
-        if key == Qt.Key_Escape or ((mods & Qt.ControlModifier) and key == Qt.Key_K):
-            self.on_close()
-            return
-
-    def mousePressEvent(self, event) -> None:
-        rect = self._layout_metrics()[0]
-        if not rect.contains(event.position()):
-            self.on_close()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 155))
-
-        (
-            rect,
-            col_w,
-            col_gap,
-            pad_x,
-            pad_y,
-            group_gap,
-            header_h,
-            row_h,
-            header_font,
-            action_font,
-            key_font,
-        ) = self._layout_metrics()
-
-        painter.setPen(QPen(self.theme.selected_border, 1.5))
-        painter.setBrush(QColor(0, 0, 0, 255))
-        painter.drawRoundedRect(rect, 14, 14)
-
-        key_color = self.theme.alpha(self.theme.body_text, 205)
-        max_rows = max(len(rows) for _, rows in KEYBINDING_GROUPS)
-        block_h = header_h + max_rows * row_h
-
-        for idx, (title, rows) in enumerate(KEYBINDING_GROUPS):
-            col = idx % 2
-            row_group = idx // 2
-            x = rect.left() + pad_x + col * (col_w + col_gap)
-            y = rect.top() + pad_y + row_group * (block_h + group_gap)
-
-            painter.setFont(header_font)
-            painter.setPen(self.theme.selected_border)
-            painter.drawText(
-                QRectF(x, y, col_w, header_h),
-                Qt.AlignVCenter | Qt.AlignLeft,
-                title,
-            )
-
-            row_y = y + header_h
-            for action, keys in rows:
-                row_rect = QRectF(x, row_y, col_w, row_h)
-                painter.setFont(action_font)
-                painter.setPen(self.theme.text)
-                painter.drawText(row_rect, Qt.AlignVCenter | Qt.AlignLeft, action)
-
-                painter.setFont(key_font)
-                painter.setPen(key_color)
-                painter.drawText(row_rect, Qt.AlignVCenter | Qt.AlignRight, keys)
-                row_y += row_h
 
 
 class PromptDeck(QWidget):
@@ -490,6 +314,12 @@ class PromptDeck(QWidget):
         self.update()
 
     def _clear_status(self) -> None:
+        """Clear any transient status pill message and stop its timer.
+
+        Returns
+        -------
+        None
+        """
         self._status_timer.stop()
         if self.status or self.status_is_error:
             self.status = ""
@@ -497,23 +327,69 @@ class PromptDeck(QWidget):
             self.update()
 
     def _notify(self, message: str, error: bool = False, timeout_ms: int = 3000) -> None:
+        """Display a transient status notification in the overlay header.
+
+        Parameters
+        ----------
+        message : str
+            Short human-readable feedback string.
+        error : bool, optional
+            Highlight the notification using ``theme.error`` when ``True``.
+        timeout_ms : int, optional
+            Milliseconds before the status message clears automatically.
+
+        Returns
+        -------
+        None
+        """
         self.status = message
         self.status_is_error = error
         self._status_timer.start(timeout_ms)
         self.update()
 
     def _ensure_sources(self) -> LoadedSources:
+        """Lazily scan deck source files and return cached TOML snapshots.
+
+        Returns
+        -------
+        LoadedSources
+            Scanned deck tree, locations, and SHA-256 file snapshots.
+        """
         if self.sources is None:
             self.sources = scan_sources(self.deck_source)
             self.decks = self.sources.decks
             self._clamp_selection()
+
         return self.sources
 
     def _clamp_selection(self) -> None:
+        """Keep ``deck_index`` and ``card_index`` within valid bounds.
+
+        Returns
+        -------
+        None
+        """
         self.deck_index = max(0, min(len(self.decks) - 1, self.deck_index))
         self.card_index = max(0, min(len(self.deck.cards) - 1, self.card_index))
 
-    def _reload_sources(self, deck_index: int | None = None, card_index: int | None = None) -> None:
+    def _reload_sources(
+        self,
+        deck_index: int | None = None,
+        card_index: int | None = None,
+    ) -> None:
+        """Rescan deck files after a write and update overlay selection.
+
+        Parameters
+        ----------
+        deck_index : int or None, optional
+            Target deck index to select after reloading.
+        card_index : int or None, optional
+            Target card index to select after reloading.
+
+        Returns
+        -------
+        None
+        """
         self.sources = scan_sources(self.deck_source)
         self.decks = self.sources.decks
         if deck_index is not None:
@@ -525,9 +401,16 @@ class PromptDeck(QWidget):
         self.update()
 
     def _close_modal(self) -> None:
+        """Dismiss any active modal overlay and restore keyboard focus.
+
+        Returns
+        -------
+        None
+        """
         modal = self.active_modal
         if modal is None:
             return
+
         self.active_modal = None
         modal.hide()
         modal.deleteLater()
@@ -537,24 +420,48 @@ class PromptDeck(QWidget):
         self.update()
 
     def resizeEvent(self, event) -> None:
+        """Keep any open modal overlay sized to the full window bounds.
+
+        Parameters
+        ----------
+        event : QResizeEvent
+            Qt resize event.
+
+        Returns
+        -------
+        None
+        """
         if self.active_modal is not None:
             self.active_modal.setGeometry(self.rect())
         super().resizeEvent(event)
 
     def card_body_font_size(self) -> int:
-        """Compute the active card grid body font size in points."""
+        """Compute the active card grid body font size in points.
+
+        Returns
+        -------
+        int
+            Clamped body point size used to keep the inline editor proportional
+            to the current card grid.
+        """
         count = max(1, len(self.deck.cards))
         columns, rows = self.grid_dimensions(count)
         margin_x = max(42, self.width() * 0.055)
         margin_y = max(42, self.height() * 0.075)
         gap = max(18, min(self.width(), self.height()) * 0.026)
-        tile_w = (self.width() - margin_x * 2 - gap * (columns - 1)) / columns
-        tile_h = (self.height() - margin_y * 2 - gap * (rows - 1)) / rows
-        scale = min(tile_w / 360, tile_h / 245)
+        tile_width = (self.width() - margin_x * 2 - gap * (columns - 1)) / columns
+        tile_height = (self.height() - margin_y * 2 - gap * (rows - 1)) / rows
+        scale = min(tile_width / 360, tile_height / 245)
+
         return max(12, min(19, int(14 * scale)))
 
     def open_card_editor(self) -> None:
-        """Open the inline editor focused on the selected card body."""
+        """Open the inline editor focused on the selected card body.
+
+        Returns
+        -------
+        None
+        """
         if self.embedded or self.deck_finder_open:
             return
         try:
@@ -563,16 +470,16 @@ class PromptDeck(QWidget):
             self._notify(str(exc), error=True, timeout_ms=4500)
             return
 
-        deck_idx = self.deck_index
-        card_idx = self.card_index
+        deck_index = self.deck_index
+        card_index = self.card_index
         card = self.card
 
         def save(title: str, key: str, body: str) -> str | None:
             try:
                 sources = self.sources or self._ensure_sources()
-                undo = save_edited_card(sources, deck_idx, card_idx, title, key, body)
+                undo = save_edited_card(sources, deck_index, card_index, title, key, body)
                 self.undo_stack.append(undo)
-                self._reload_sources(deck_idx, card_idx)
+                self._reload_sources(deck_index, card_index)
                 self._close_modal()
                 self._notify(f"Saved '{title.strip()}'")
                 return None
@@ -594,7 +501,17 @@ class PromptDeck(QWidget):
         )
 
     def open_new_card_editor(self, from_clipboard: bool = False) -> None:
-        """Open the inline editor for a new card focused on the title."""
+        """Open the inline editor for a new card focused on the title.
+
+        Parameters
+        ----------
+        from_clipboard : bool, optional
+            Pre-populate the card body from the system clipboard when ``True``.
+
+        Returns
+        -------
+        None
+        """
         if self.embedded or self.deck_finder_open:
             return
         try:
@@ -603,16 +520,18 @@ class PromptDeck(QWidget):
             self._notify(str(exc), error=True, timeout_ms=4500)
             return
 
-        deck_idx = self.deck_index
-        origin_card_idx = self.card_index
+        deck_index = self.deck_index
+        origin_card_index = self.card_index
         initial_body = QApplication.clipboard().text() if from_clipboard else ""
 
         def save(title: str, key: str, body: str) -> str | None:
             try:
                 sources = self.sources or self._ensure_sources()
-                undo = create_card(sources, deck_idx, title, key, body)
-                self.undo_stack.append(replace(undo, deck_index=deck_idx, card_index=origin_card_idx))
-                self._reload_sources(deck_idx, None)
+                undo = create_card(sources, deck_index, title, key, body)
+                self.undo_stack.append(
+                    replace(undo, deck_index=deck_index, card_index=origin_card_index)
+                )
+                self._reload_sources(deck_index, None)
                 self.card_index = len(self.deck.cards) - 1
                 self._close_modal()
                 self._notify(f"Created '{title.strip()}'")
@@ -633,7 +552,12 @@ class PromptDeck(QWidget):
         )
 
     def archive_selected(self) -> None:
-        """Archive the selected card immediately without confirmation."""
+        """Archive the selected card immediately without a confirmation dialog.
+
+        Returns
+        -------
+        None
+        """
         if self.embedded or self.deck_finder_open:
             return
         try:
@@ -647,7 +571,12 @@ class PromptDeck(QWidget):
             self._notify(str(exc), error=True, timeout_ms=4500)
 
     def open_move_selector(self) -> None:
-        """Open the selector to move the current card to another deck."""
+        """Open the quick selector to move the current card to another deck.
+
+        Returns
+        -------
+        None
+        """
         if self.embedded or self.deck_finder_open:
             return
         if len(self.decks) < 2:
@@ -659,26 +588,31 @@ class PromptDeck(QWidget):
             self._notify(str(exc), error=True, timeout_ms=4500)
             return
 
-        src_deck_idx = self.deck_index
-        src_card_idx = self.card_index
+        source_deck_index = self.deck_index
+        source_card_index = self.card_index
         card_title = self.card.title
         items = [
             SelectorItem(
-                str(idx),
+                str(index),
                 deck.name,
                 "1 card" if len(deck.cards) == 1 else f"{len(deck.cards)} cards",
             )
-            for idx, deck in enumerate(self.decks)
-            if idx != src_deck_idx
+            for index, deck in enumerate(self.decks)
+            if index != source_deck_index
         ]
 
         def choose(item: SelectorItem) -> None:
-            target_idx = int(item.item_id)
-            target_name = self.decks[target_idx].name
+            target_deck_index = int(item.item_id)
+            target_name = self.decks[target_deck_index].name
             self._close_modal()
             try:
                 sources = self._ensure_sources()
-                undo = move_card(sources, src_deck_idx, src_card_idx, target_idx)
+                undo = move_card(
+                    sources,
+                    source_deck_index,
+                    source_card_index,
+                    target_deck_index,
+                )
                 self.undo_stack.append(undo)
                 self._reload_sources()
                 self._notify(f"Moved '{card_title}' to {target_name}")
@@ -696,7 +630,12 @@ class PromptDeck(QWidget):
         )
 
     def open_restore_selector(self) -> None:
-        """Open the selector to restore an archived card."""
+        """Open the quick selector to restore a previously archived card.
+
+        Returns
+        -------
+        None
+        """
         if self.embedded or self.deck_finder_open:
             return
         try:
@@ -710,14 +649,14 @@ class PromptDeck(QWidget):
             self._notify("No archived cards")
             return
 
-        by_id: dict[str, ArchivedCard] = {entry.id: entry for entry in archived}
+        archived_by_id: dict[str, ArchivedCard] = {entry.id: entry for entry in archived}
         items = [
             SelectorItem(entry.id, entry.title, entry.deck_name)
             for entry in archived
         ]
 
         def choose(item: SelectorItem) -> None:
-            entry = by_id[item.item_id]
+            entry = archived_by_id[item.item_id]
             self._close_modal()
             try:
                 sources = self._ensure_sources()
@@ -734,16 +673,16 @@ class PromptDeck(QWidget):
                     self.deck_index = result.deck_index
                     self.card_index = result.card_index
                 else:
-                    match = next(
+                    restored_match = next(
                         (
-                            idx
-                            for idx, loc in enumerate(self.sources.deck_locations)
-                            if loc.file_path == entry.deck_file.resolve()
-                            and loc.deck_name == entry.deck_name
+                            index
+                            for index, location in enumerate(self.sources.deck_locations)
+                            if location.file_path == entry.deck_file.resolve()
+                            and location.deck_name == entry.deck_name
                         ),
                         0,
                     )
-                    self.deck_index = match
+                    self.deck_index = restored_match
                     self.card_index = min(entry.card_index, len(self.deck.cards) - 1)
                 self._clamp_selection()
                 self._notify(f"Restored '{entry.title}'")
@@ -761,17 +700,32 @@ class PromptDeck(QWidget):
         )
 
     def open_keybindings(self) -> None:
-        """Toggle the read-only keyboard shortcut reference."""
+        """Toggle the read-only keyboard shortcut cheat sheet.
+
+        Returns
+        -------
+        None
+        """
         if self.embedded or self.deck_finder_open:
             return
         if isinstance(self.active_modal, KeybindingsOverlay):
             self._close_modal()
             return
+
         self._close_modal()
-        self.active_modal = KeybindingsOverlay(self, self.theme, on_close=self._close_modal)
+        self.active_modal = KeybindingsOverlay(
+            self,
+            self.theme,
+            on_close=self._close_modal,
+        )
 
     def undo_last_action(self) -> None:
-        """Undo the most recent card management action on disk and in UI."""
+        """Undo the most recent card management action on disk and in the UI.
+
+        Returns
+        -------
+        None
+        """
         if self.embedded or self.deck_finder_open:
             return
         if not self.undo_stack:
