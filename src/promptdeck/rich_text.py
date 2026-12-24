@@ -1,8 +1,21 @@
-"""Cached QTextDocument Markdown and syntax-highlighting renderer."""
+"""Cached QTextDocument Markdown rendering for PromptDeck cards.
+
+Rendering runs in four clear stages:
+
+1. Preprocess plain prose newlines into Markdown hard breaks while leaving
+   fenced code blocks and list continuations untouched.
+2. Parse Markdown into a :class:`SafeMarkdownDocument` with raw HTML and
+   external resource loading disabled.
+3. Run focused styling passes for fenced code blocks, tables, headings,
+   inline code/links, and custom-painted blockquote/rule metadata.
+4. Draw the cached layout clipped cleanly to whole lines with a plain
+   ellipsis when body text overflows.
+"""
 
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from PySide6.QtCore import QRectF, Qt, QUrl
 from PySide6.QtGui import (
@@ -13,6 +26,7 @@ from PySide6.QtGui import (
     QPainter,
     QPalette,
     QPen,
+    QTextBlock,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
@@ -25,10 +39,17 @@ from PySide6.QtGui import (
     QTextTableFormat,
 )
 
-_MAX_DOC_CACHE = 128
+from .syntax import tokenize_code
 
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<marker>`{3,}|~{3,})(?P<info>[^\n]*)$")
-_STRUCTURAL_LINE_RE = re.compile(
+MAX_CACHED_DOCUMENTS = 128
+
+HEADING_SCALES: dict[int, float] = {1: 1.18, 2: 1.10}
+CODE_FONT_SCALE = 0.90
+TABLE_FONT_SCALE = 0.90
+BLOCKQUOTE_STEP_PX = 10.0
+
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<marker>`{3,}|~{3,})(?P<info>[^\n]*)$")
+STRUCTURAL_LINE_RE = re.compile(
     r"^ {0,3}(?:"
     r"#{1,6}(?:\s|$)"
     r"|(?:-{3,}|\*{3,}|_{3,})[ \t]*$"
@@ -38,124 +59,44 @@ _STRUCTURAL_LINE_RE = re.compile(
     r"|```|~~~"
     r")"
 )
-_QUOTE_PREFIX_RE = re.compile(r"^(?P<prefix>(?:\s*>\s?)+)(?P<rest>.*)$")
-_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+QUOTE_PREFIX_RE = re.compile(r"^(?P<prefix>(?:\s*>\s?)+)(?P<rest>.*)$")
+LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 
-_LANG_ALIASES = {
-    "py": "python",
-    "python": "python",
-    "python3": "python",
-    "sh": "shell",
-    "bash": "shell",
-    "zsh": "shell",
-    "fish": "shell",
-    "shell": "shell",
-    "console": "shell",
-    "c": "clike",
-    "h": "clike",
-    "cpp": "clike",
-    "c++": "clike",
-    "cc": "clike",
-    "cxx": "clike",
-    "hpp": "clike",
-    "rs": "clike",
-    "rust": "clike",
-    "go": "clike",
-    "java": "clike",
-    "js": "clike",
-    "javascript": "clike",
-    "ts": "clike",
-    "typescript": "clike",
-    "css": "clike",
-    "json": "config",
-    "toml": "config",
-    "yaml": "config",
-    "yml": "config",
-    "ini": "config",
-    "cfg": "config",
-    "tex": "latex",
-    "latex": "latex",
-    "sql": "sql",
-}
 
-_KEYWORDS = {
-    "python": (
-        "and|as|assert|async|await|break|class|continue|def|del|elif|else|except|"
-        "False|finally|for|from|global|if|import|in|is|lambda|None|nonlocal|not|"
-        "or|pass|raise|return|True|try|while|with|yield|match|case"
-    ),
-    "shell": (
-        "if|then|elif|else|fi|for|in|do|done|while|until|case|esac|function|"
-        "return|exit|local|export|unset|set|trap|readonly|shift|true|false"
-    ),
-    "clike": (
-        "auto|bool|break|case|catch|char|class|const|constexpr|continue|default|"
-        "delete|do|double|else|enum|export|extern|false|float|fn|for|func|if|"
-        "impl|import|in|int|interface|let|long|match|mod|mut|namespace|new|null|"
-        "nullptr|package|private|pub|public|return|self|short|signed|sizeof|"
-        "static|struct|switch|template|this|throw|trait|true|try|type|typedef|"
-        "typename|unsigned|use|using|var|virtual|void|while|yield|async|await"
-    ),
-    "config": "true|false|null|yes|no|on|off",
-    "sql": (
-        "SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|"
-        "DROP|ALTER|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|LIMIT|AS|AND|"
-        "OR|NOT|NULL|DISTINCT|HAVING|UNION|INDEX"
-    ),
-}
+class BlockquoteSpan(NamedTuple):
+    """Contiguous range of blocks sharing a blockquote nesting depth.
 
-_TOKEN_RES = {
-    "python": re.compile(
-        r"(?P<comment>#[^\n]*)"
-        r"|(?P<string>\"\"\"[\s\S]*?\"\"\"|'''[\s\S]*?'''|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
-        r"|(?P<decorator>@[A-Za-z_]\w*)"
-        rf"|(?P<keyword>\b(?:{_KEYWORDS['python']})\b)"
-        r"|(?P<number>\b(?:0[xXbBoO][\da-fA-F_]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b)"
-        r"|(?P<func>\b[A-Za-z_]\w*(?=\s*\())"
-    ),
-    "clike": re.compile(
-        r"(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"
-        r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"
-        rf"|(?P<keyword>\b(?:{_KEYWORDS['clike']})\b)"
-        r"|(?P<type>\b[A-Z][A-Za-z0-9_]*\b)"
-        r"|(?P<number>\b(?:0[xXbBoO][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b)"
-        r"|(?P<func>\b[A-Za-z_]\w*(?=\s*\())"
-    ),
-    "shell": re.compile(
-        r"(?P<comment>#[^\n]*)"
-        r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'[^']*')"
-        r"|(?P<var>\$(?:\{[^}]+\}|[A-Za-z_]\w*|\d|[?!@#$*]))"
-        rf"|(?P<keyword>\b(?:{_KEYWORDS['shell']})\b)"
-        r"|(?P<number>\b\d+(?:\.\d+)?\b)"
-    ),
-    "config": re.compile(
-        r"(?P<comment>#[^\n]*)"
-        r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'[^']*')"
-        r"|(?P<key>^\s*[A-Za-z0-9_.-]+(?=\s*[:=]))"
-        rf"|(?P<keyword>\b(?:{_KEYWORDS['config']})\b)"
-        r"|(?P<number>\b\d+(?:\.\d+)?\b)",
-        re.MULTILINE,
-    ),
-    "latex": re.compile(
-        r"(?P<comment>%[^\n]*)"
-        r"|(?P<keyword>\\[A-Za-z@]+)"
-        r"|(?P<number>\b\d+(?:\.\d+)?\b)"
-    ),
-    "sql": re.compile(
-        r"(?P<comment>--[^\n]*|/\*[\s\S]*?\*/)"
-        r"|(?P<string>'(?:''|[^'])*')"
-        rf"|(?P<keyword>\b(?:{_KEYWORDS['sql']})\b)"
-        r"|(?P<number>\b\d+(?:\.\d+)?\b)",
-        re.IGNORECASE,
-    ),
-    "generic": re.compile(
-        r"(?P<comment>(?:#|//)[^\n]*)"
-        r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
-        r"|(?P<number>\b\d+(?:\.\d+)?\b)"
-    ),
-}
+    Attributes
+    ----------
+    depth : int
+        One-based blockquote nesting level.
+    start_block : int
+        First Qt block number in the quoted run.
+    end_block : int
+        Last Qt block number in the quoted run, inclusive.
+    """
 
-_HEADING_SCALES = {1: 1.18, 2: 1.10}
+    depth: int
+    start_block: int
+    end_block: int
+
+
+class CodeLineSpan(NamedTuple):
+    """Mapping between a line inside joined code text and its Qt document offset.
+
+    Attributes
+    ----------
+    text_start : int
+        Inclusive offset of the line inside the joined code string.
+    text_end : int
+        Exclusive offset of the line inside the joined code string.
+    doc_position : int
+        Starting character position of the corresponding Qt block.
+    """
+
+    text_start: int
+    text_end: int
+    doc_position: int
 
 
 @dataclass(frozen=True)
@@ -184,6 +125,8 @@ class RichTextPalette:
         Horizontal separator line color.
     overflow_fg : QColor
         Plain ellipsis color when body text overflows.
+    link_fg : QColor
+        Foreground color for Markdown links.
     syntax : dict[str, QColor]
         Token colors keyed by lexer group name.
     """
@@ -203,7 +146,13 @@ class RichTextPalette:
 
     @property
     def cache_key(self) -> tuple[int, ...]:
-        """Return a hashable key representing this palette."""
+        """Return a hashable tuple representing this palette.
+
+        Returns
+        -------
+        tuple[int, ...]
+            RGBA integer signature used as part of the document cache key.
+        """
         return (
             self.text.rgba(),
             self.heading.rgba(),
@@ -228,42 +177,47 @@ class RichTextPalette:
             Palette tuned for dark or light card foregrounds.
         """
         base_text = theme.selected_text if selected else theme.body_text
-        dark_text = _relative_luminance(base_text) < 0.35
+        uses_dark_text = _relative_luminance(base_text) < 0.35
 
-        if dark_text:
-            code_bg = QColor(0, 0, 0, 26)
-            inline_code_bg = QColor(0, 0, 0, 22)
-            inline_code_fg = QColor("#0b2239")
-            table_border = QColor(0, 0, 0, 62)
-            table_header_bg = QColor(0, 0, 0, 30)
-            blockquote_border = QColor(0, 0, 0, 90)
-            rule_color = QColor(0, 0, 0, 68)
-            heading = QColor(base_text)
-            overflow_fg = QColor(0, 0, 0, 175)
-            link_fg = QColor("#072a4f")
-            syntax = {
-                "keyword": QColor("#0a2e5c"),
-                "string": QColor("#113d29"),
-                "comment": QColor("#262f3b"),
-                "number": QColor("#5e1f0c"),
-                "type": QColor("#35136e"),
-                "func": QColor("#083644"),
-                "decorator": QColor("#3b0764"),
-                "var": QColor("#631515"),
-                "key": QColor("#083644"),
-            }
-        else:
-            code_bg = QColor(255, 255, 255, 20)
-            inline_code_bg = QColor(255, 255, 255, 24)
-            inline_code_fg = QColor("#e2f1ff")
-            table_border = theme.alpha(theme.muted, 150)
-            table_header_bg = QColor(255, 255, 255, 24)
-            blockquote_border = theme.alpha(base_text, 115)
-            rule_color = theme.alpha(theme.muted, 140)
-            heading = QColor(base_text)
-            overflow_fg = theme.alpha(base_text, 175)
-            link_fg = QColor("#7dd3fc")
-            syntax = {
+        if uses_dark_text:
+            return cls(
+                text=QColor(base_text),
+                heading=QColor(base_text),
+                code_bg=QColor(0, 0, 0, 26),
+                inline_code_bg=QColor(0, 0, 0, 22),
+                inline_code_fg=QColor("#0b2239"),
+                table_border=QColor(0, 0, 0, 62),
+                table_header_bg=QColor(0, 0, 0, 30),
+                blockquote_border=QColor(0, 0, 0, 90),
+                rule_color=QColor(0, 0, 0, 68),
+                overflow_fg=QColor(0, 0, 0, 175),
+                link_fg=QColor("#072a4f"),
+                syntax={
+                    "keyword": QColor("#0a2e5c"),
+                    "string": QColor("#113d29"),
+                    "comment": QColor("#262f3b"),
+                    "number": QColor("#5e1f0c"),
+                    "type": QColor("#35136e"),
+                    "func": QColor("#083644"),
+                    "decorator": QColor("#3b0764"),
+                    "var": QColor("#631515"),
+                    "key": QColor("#083644"),
+                },
+            )
+
+        return cls(
+            text=QColor(base_text),
+            heading=QColor(base_text),
+            code_bg=QColor(255, 255, 255, 20),
+            inline_code_bg=QColor(255, 255, 255, 24),
+            inline_code_fg=QColor("#e2f1ff"),
+            table_border=theme.alpha(theme.muted, 150),
+            table_header_bg=QColor(255, 255, 255, 24),
+            blockquote_border=theme.alpha(base_text, 115),
+            rule_color=theme.alpha(theme.muted, 140),
+            overflow_fg=theme.alpha(base_text, 175),
+            link_fg=QColor("#7dd3fc"),
+            syntax={
                 "keyword": QColor("#7dd3fc"),
                 "string": QColor("#86efac"),
                 "comment": QColor("#a3b3c6"),
@@ -273,37 +227,141 @@ class RichTextPalette:
                 "decorator": QColor("#f0abfc"),
                 "var": QColor("#fca5a5"),
                 "key": QColor("#93c5fd"),
-            }
-
-        return cls(
-            text=QColor(base_text),
-            heading=heading,
-            code_bg=code_bg,
-            inline_code_bg=inline_code_bg,
-            inline_code_fg=inline_code_fg,
-            table_border=table_border,
-            table_header_bg=table_header_bg,
-            blockquote_border=blockquote_border,
-            rule_color=rule_color,
-            overflow_fg=overflow_fg,
-            link_fg=link_fg,
-            syntax=syntax,
+            },
         )
 
 
+class SafeMarkdownDocument(QTextDocument):
+    """QTextDocument that unconditionally blocks all external resource loads.
+
+    Attributes
+    ----------
+    blockquote_runs : list[BlockquoteSpan]
+        Recorded blockquote block ranges painted as subtle vertical bars.
+    rule_blocks : list[int]
+        Block numbers where Qt's built-in horizontal rule was replaced by a
+        custom-painted divider.
+    """
+
+    def __init__(self, parent=None):
+        """Initialize an empty document with no base URL.
+
+        Parameters
+        ----------
+        parent : QObject or None, optional
+            Optional Qt parent object.
+        """
+        super().__init__(parent)
+        self.setBaseUrl(QUrl())
+        self.blockquote_runs: list[BlockquoteSpan] = []
+        self.rule_blocks: list[int] = []
+
+    def loadResource(self, resource_type: int, name: QUrl):
+        """Deny every external or local resource request.
+
+        Parameters
+        ----------
+        resource_type : int
+            Qt resource type constant requested during Markdown layout.
+        name : QUrl
+            Requested resource URL.
+
+        Returns
+        -------
+        None
+            Always returns ``None`` so images, stylesheets, and remote URLs
+            are never fetched.
+        """
+        return None
+
+
 def _relative_luminance(color: QColor) -> float:
-    def linear(channel: int) -> float:
-        norm = channel / 255.0
-        return norm / 12.92 if norm <= 0.04045 else ((norm + 0.055) / 1.055) ** 2.4
+    """Compute WCAG relative luminance for an sRGB color.
 
-    return (
-        0.2126 * linear(color.red())
-        + 0.7152 * linear(color.green())
-        + 0.0722 * linear(color.blue())
-    )
+    Parameters
+    ----------
+    color : QColor
+        Color whose luminance is evaluated.
+
+    Returns
+    -------
+    float
+        Relative luminance in ``[0.0, 1.0]``.
+    """
+    def linearize(channel: int) -> float:
+        normalized = channel / 255.0
+        if normalized <= 0.04045:
+            return normalized / 12.92
+
+        return ((normalized + 0.055) / 1.055) ** 2.4
+
+    red = linearize(color.red())
+    green = linearize(color.green())
+    blue = linearize(color.blue())
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
 
 
-def _lru_put(cache: OrderedDict, key, value, max_size: int) -> None:
+def _font_point_size(font: QFont) -> float:
+    """Return a positive floating-point size for ``font``.
+
+    Parameters
+    ----------
+    font : QFont
+        Font whose point size should be inspected.
+
+    Returns
+    -------
+    float
+        Point size in points, falling back to integer ``pointSize()`` when
+        ``pointSizeF()`` is unset.
+    """
+    point_size = font.pointSizeF()
+    if point_size > 0:
+        return point_size
+
+    return float(max(1, font.pointSize()))
+
+
+def _code_font_for(body_font: QFont) -> QFont:
+    """Build the monospace font used for inline code and fenced code blocks.
+
+    Parameters
+    ----------
+    body_font : QFont
+        Base card body font.
+
+    Returns
+    -------
+    QFont
+        Fixed-pitch font sized at 90% of ``body_font``.
+    """
+    font = QFont()
+    font.setFamilies(["JetBrains Mono", "Monospace"])
+    font.setStyleHint(QFont.Monospace)
+    font.setFixedPitch(True)
+    font.setPointSizeF(_font_point_size(body_font) * CODE_FONT_SCALE)
+
+    return font
+
+
+def _lru_put(cache: OrderedDict, key: tuple, value: object, max_size: int) -> None:
+    """Insert or refresh an entry in a bounded LRU ordered dictionary.
+
+    Parameters
+    ----------
+    cache : OrderedDict
+        Target LRU mapping mutated in place.
+    key : tuple
+        Hashable cache key.
+    value : object
+        Cached value to store under ``key``.
+    max_size : int
+        Maximum number of entries retained before evicting oldest items.
+
+    Returns
+    -------
+    None
+    """
     cache[key] = value
     cache.move_to_end(key)
     while len(cache) > max_size:
@@ -311,412 +369,710 @@ def _lru_put(cache: OrderedDict, key, value, max_size: int) -> None:
 
 
 def _is_plain_prose_line(line: str) -> bool:
-    return bool(line.strip()) and _STRUCTURAL_LINE_RE.match(line) is None
+    """Check whether a line is ordinary prose rather than Markdown structure.
+
+    Parameters
+    ----------
+    line : str
+        Single line of Markdown source without its trailing newline.
+
+    Returns
+    -------
+    bool
+        ``True`` when ``line`` is non-empty and does not start a heading,
+        list item, horizontal rule, table row, or code fence.
+    """
+    return bool(line.strip()) and STRUCTURAL_LINE_RE.match(line) is None
+
+
+def _should_insert_hard_break(current_line: str, next_line: str) -> bool:
+    """Decide whether a single newline between two prose lines needs a hard break.
+
+    Parameters
+    ----------
+    current_line : str
+        Line currently being emitted.
+    next_line : str
+        Immediately following line in the source text.
+
+    Returns
+    -------
+    bool
+        ``True`` when both lines are plain prose at the same blockquote depth.
+    """
+    current_quote = QUOTE_PREFIX_RE.match(current_line)
+    next_quote = QUOTE_PREFIX_RE.match(next_line)
+
+    if current_quote and next_quote:
+        same_depth = current_quote.group("prefix").strip() == next_quote.group("prefix").strip()
+        return (
+            same_depth
+            and _is_plain_prose_line(current_quote.group("rest"))
+            and _is_plain_prose_line(next_quote.group("rest"))
+        )
+
+    if current_quote is None and next_quote is None:
+        return _is_plain_prose_line(current_line) and _is_plain_prose_line(next_line)
+
+    return False
 
 
 def _preserve_line_breaks(source: str) -> str:
-    """Turn meaningful single newlines into Markdown hard breaks outside code and lists."""
+    """Convert meaningful single newlines into Markdown hard breaks.
+
+    Prompt cards frequently contain line-oriented instructions where a single
+    newline should stay visible. This pass appends two trailing spaces between
+    consecutive prose lines while skipping fenced code blocks and active lists,
+    because Qt's ``md4c`` parser splits list items on hard breaks.
+
+    Parameters
+    ----------
+    source : str
+        Raw Markdown source string.
+
+    Returns
+    -------
+    str
+        Markdown source ready for ``QTextDocument.setMarkdown()``.
+    """
     lines = source.split("\n")
-    out: list[str] = []
+    output: list[str] = []
     fence_char = ""
-    fence_len = 0
+    fence_length = 0
     in_list = False
 
-    for idx, line in enumerate(lines):
+    for index, line in enumerate(lines):
         if fence_char:
-            out.append(line)
-            close_match = re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line)
-            if close_match:
+            output.append(line)
+            close_pattern = rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_length},}}[ \t]*$"
+            if re.match(close_pattern, line):
                 fence_char = ""
-                fence_len = 0
+                fence_length = 0
             continue
 
-        open_match = _FENCE_OPEN_RE.match(line)
-        if open_match:
-            marker = open_match.group("marker")
+        fence_open = FENCE_OPEN_RE.match(line)
+        if fence_open:
+            marker = fence_open.group("marker")
             fence_char = marker[0]
-            fence_len = len(marker)
+            fence_length = len(marker)
             in_list = False
-            out.append(line)
+            output.append(line)
             continue
 
         if not line.strip():
             in_list = False
-            out.append(line)
+            output.append(line)
             continue
 
-        if _LIST_ITEM_RE.match(line):
+        if LIST_ITEM_RE.match(line):
             in_list = True
-            out.append(line)
+            output.append(line)
             continue
 
-        if _STRUCTURAL_LINE_RE.match(line):
+        if STRUCTURAL_LINE_RE.match(line):
             in_list = False
-            out.append(line)
+            output.append(line)
             continue
 
         # Qt's md4c parser splits a list item into a new item on any hard break.
         if in_list:
-            out.append(line)
+            output.append(line)
             continue
 
-        if idx + 1 < len(lines):
-            nxt = lines[idx + 1]
-            cur_quote = _QUOTE_PREFIX_RE.match(line)
-            nxt_quote = _QUOTE_PREFIX_RE.match(nxt)
-            if cur_quote and nxt_quote:
-                if (
-                    cur_quote.group("prefix").strip() == nxt_quote.group("prefix").strip()
-                    and _is_plain_prose_line(cur_quote.group("rest"))
-                    and _is_plain_prose_line(nxt_quote.group("rest"))
-                ):
-                    out.append(line.rstrip() + "  ")
-                    continue
-            elif (
-                cur_quote is None
-                and nxt_quote is None
-                and _is_plain_prose_line(line)
-                and _is_plain_prose_line(nxt)
-            ):
-                out.append(line.rstrip() + "  ")
-                continue
+        has_next_line = index + 1 < len(lines)
+        if has_next_line and _should_insert_hard_break(line, lines[index + 1]):
+            output.append(line.rstrip() + "  ")
+            continue
 
-        out.append(line)
+        output.append(line)
 
-    return "\n".join(out)
+    return "\n".join(output)
 
 
-class SafeMarkdownDocument(QTextDocument):
-    """QTextDocument that unconditionally blocks all external resource loads."""
+def _collect_code_runs(document: QTextDocument) -> list[tuple[str, list[QTextBlock]]]:
+    """Group consecutive fenced code blocks that share a language label.
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setBaseUrl(QUrl())
-        self.blockquote_runs: list[tuple[int, int, int]] = []
-        self.rule_blocks: list[int] = []
+    Parameters
+    ----------
+    document : QTextDocument
+        Parsed Markdown document.
 
-    def loadResource(self, resource_type: int, name: QUrl):
-        """Deny every external or local resource request."""
-        return None
+    Returns
+    -------
+    list[tuple[str, list[QTextBlock]]]
+        Ordered ``(language, blocks)`` pairs, splitting consecutive fences
+        when their declared language changes.
+    """
+    runs: list[tuple[str, list[QTextBlock]]] = []
+    current_language: str | None = None
+    current_blocks: list[QTextBlock] = []
+
+    block = document.begin()
+    while block.isValid():
+        block_format = block.blockFormat()
+        is_code_fence = bool(block_format.stringProperty(QTextFormat.BlockCodeFence))
+
+        if is_code_fence:
+            language = block_format.stringProperty(QTextFormat.BlockCodeLanguage).strip().lower()
+            if current_blocks and language != current_language:
+                runs.append((current_language or "", current_blocks))
+                current_blocks = []
+            current_language = language
+            current_blocks.append(block)
+        elif current_blocks:
+            runs.append((current_language or "", current_blocks))
+            current_blocks = []
+            current_language = None
+
+        block = block.next()
+
+    if current_blocks:
+        runs.append((current_language or "", current_blocks))
+
+    return runs
 
 
-def _code_font_for(body_font: QFont) -> QFont:
-    body_pt = body_font.pointSizeF()
-    if body_pt <= 0:
-        body_pt = float(max(1, body_font.pointSize()))
-
-    font = QFont()
-    font.setFamilies(["JetBrains Mono", "Monospace"])
-    font.setStyleHint(QFont.Monospace)
-    font.setFixedPitch(True)
-    font.setPointSizeF(body_pt * 0.90)
-    return font
-
-
-def _highlight_code_blocks(
-    doc: QTextDocument,
+def _style_code_run(
+    document: QTextDocument,
+    blocks: list[QTextBlock],
+    language: str,
     palette: RichTextPalette,
     code_font: QFont,
 ) -> None:
-    block = doc.begin()
-    code_run: list = []
+    """Apply container padding, monospace font, and syntax colors to one fence.
 
-    def flush_run(blocks: list) -> None:
-        if not blocks:
-            return
+    Parameters
+    ----------
+    document : QTextDocument
+        Target document owning ``blocks``.
+    blocks : list[QTextBlock]
+        Contiguous Qt blocks belonging to one fenced code block.
+    language : str
+        Normalized language label from the Markdown fence.
+    palette : RichTextPalette
+        Active theme-aware syntax and background colors.
+    code_font : QFont
+        Monospace font for code text.
 
-        raw_lang = blocks[0].blockFormat().stringProperty(QTextFormat.BlockCodeLanguage).strip().lower()
-        family = _LANG_ALIASES.get(raw_lang, "generic")
-        regex = _TOKEN_RES[family]
-        full_text = "\n".join(b.text() for b in blocks)
+    Returns
+    -------
+    None
+    """
+    base_format = QTextCharFormat()
+    base_format.setFont(code_font)
+    base_format.setForeground(palette.text)
 
-        base_fmt = QTextCharFormat()
-        base_fmt.setFont(code_font)
-        base_fmt.setForeground(palette.text)
+    cursor = QTextCursor(document)
+    line_spans: list[CodeLineSpan] = []
+    text_offset = 0
+    last_index = len(blocks) - 1
 
-        cursor = QTextCursor(doc)
-        offsets: list[tuple[int, int, int]] = []
-        running = 0
-        for idx, b in enumerate(blocks):
-            bf = b.blockFormat()
-            bf.setNonBreakableLines(False)
-            bf.setBackground(palette.code_bg)
-            bf.setLeftMargin(8.0)
-            bf.setRightMargin(8.0)
-            bf.setTopMargin(4.0 if idx == 0 else 0.0)
-            bf.setBottomMargin(4.0 if idx == len(blocks) - 1 else 0.0)
-            cursor.setPosition(b.position())
-            cursor.setBlockFormat(bf)
+    for index, block in enumerate(blocks):
+        block_format = block.blockFormat()
+        # Allow long code lines to wrap cleanly inside narrow cards.
+        block_format.setNonBreakableLines(False)
+        block_format.setBackground(palette.code_bg)
+        block_format.setLeftMargin(8.0)
+        block_format.setRightMargin(8.0)
+        block_format.setTopMargin(4.0 if index == 0 else 0.0)
+        block_format.setBottomMargin(4.0 if index == last_index else 0.0)
+        cursor.setPosition(block.position())
+        cursor.setBlockFormat(block_format)
 
-            text_len = len(b.text())
-            if text_len:
-                cursor.setPosition(b.position())
-                cursor.setPosition(b.position() + text_len, QTextCursor.KeepAnchor)
-                cursor.setCharFormat(base_fmt)
-            offsets.append((running, running + text_len, b.position()))
-            running += text_len + 1
+        line_length = len(block.text())
+        if line_length:
+            cursor.setPosition(block.position())
+            cursor.setPosition(block.position() + line_length, QTextCursor.KeepAnchor)
+            cursor.setCharFormat(base_format)
 
-        if not full_text:
-            return
+        line_spans.append(CodeLineSpan(text_offset, text_offset + line_length, block.position()))
+        text_offset += line_length + 1
 
-        for match in regex.finditer(full_text):
-            kind = match.lastgroup
-            color = palette.syntax.get(kind) if kind else None
-            if color is None:
+    full_source = "\n".join(block.text() for block in blocks)
+    for token in tokenize_code(full_source, language):
+        color = palette.syntax.get(token.kind)
+        if color is None:
+            continue
+
+        token_format = QTextCharFormat()
+        token_format.setForeground(color)
+        if token.kind == "keyword":
+            token_format.setFontWeight(QFont.DemiBold)
+        elif token.kind == "comment":
+            token_format.setFontItalic(True)
+
+        for span in line_spans:
+            if span.text_end <= token.start:
                 continue
+            if span.text_start >= token.end:
+                break
 
-            fmt = QTextCharFormat()
-            fmt.setForeground(color)
-            if kind == "keyword":
-                fmt.setFontWeight(QFont.DemiBold)
-            elif kind == "comment":
-                fmt.setFontItalic(True)
-
-            m_start, m_end = match.start(), match.end()
-            for r_start, r_end, doc_pos in offsets:
-                if r_end <= m_start:
-                    continue
-                if r_start >= m_end:
-                    break
-                seg_start = max(m_start, r_start) - r_start
-                seg_end = min(m_end, r_end) - r_start
-                if seg_end > seg_start:
-                    cursor.setPosition(doc_pos + seg_start)
-                    cursor.setPosition(doc_pos + seg_end, QTextCursor.KeepAnchor)
-                    cursor.mergeCharFormat(fmt)
-
-    current_lang: str | None = None
-    while block.isValid():
-        bf = block.blockFormat()
-        if bf.stringProperty(QTextFormat.BlockCodeFence):
-            lang = bf.stringProperty(QTextFormat.BlockCodeLanguage).strip().lower()
-            if code_run and lang != current_lang:
-                flush_run(code_run)
-                code_run = []
-            current_lang = lang
-            code_run.append(block)
-        else:
-            flush_run(code_run)
-            code_run = []
-            current_lang = None
-        block = block.next()
-    flush_run(code_run)
+            segment_start = max(token.start, span.text_start) - span.text_start
+            segment_end = min(token.end, span.text_end) - span.text_start
+            if segment_end > segment_start:
+                cursor.setPosition(span.doc_position + segment_start)
+                cursor.setPosition(span.doc_position + segment_end, QTextCursor.KeepAnchor)
+                cursor.mergeCharFormat(token_format)
 
 
-def _list_indent_width(doc: QTextDocument, body_font: QFont) -> float:
-    fm = QFontMetricsF(body_font)
+def _highlight_code_blocks(
+    document: QTextDocument,
+    palette: RichTextPalette,
+    code_font: QFont,
+) -> None:
+    """Style and syntax-highlight every fenced code block in ``document``.
+
+    Parameters
+    ----------
+    document : QTextDocument
+        Parsed Markdown document to mutate in place.
+    palette : RichTextPalette
+        Active syntax and code background colors.
+    code_font : QFont
+        Monospace font applied to code blocks.
+
+    Returns
+    -------
+    None
+    """
+    for language, blocks in _collect_code_runs(document):
+        _style_code_run(document, blocks, language, palette, code_font)
+
+
+def _list_indent_width(document: QTextDocument, body_font: QFont) -> float:
+    """Compute a list indent wide enough to avoid clipping ordered markers.
+
+    Parameters
+    ----------
+    document : QTextDocument
+        Parsed Markdown document inspected for multi-digit ordered lists.
+    body_font : QFont
+        Base card body font used to measure marker glyph widths.
+
+    Returns
+    -------
+    float
+        List indent width in pixels passed to ``QTextDocument.setIndentWidth()``.
+    """
+    metrics = QFontMetricsF(body_font)
     sample_marker = "9."
-    seen_lists: set[int] = set()
-    block = doc.begin()
+    seen_list_ids: set[int] = set()
+
+    block = document.begin()
     while block.isValid():
         text_list = block.textList()
         if text_list is not None:
             list_id = id(text_list)
-            if list_id not in seen_lists:
-                seen_lists.add(list_id)
-                if text_list.format().style().name == "ListDecimal" and text_list.count() >= 10:
+            if list_id not in seen_list_ids:
+                seen_list_ids.add(list_id)
+                is_decimal = text_list.format().style().name == "ListDecimal"
+                if is_decimal and text_list.count() >= 10:
                     sample_marker = "99."
                     break
         block = block.next()
 
-    body_pt = body_font.pointSizeF()
-    if body_pt <= 0:
-        body_pt = float(max(1, body_font.pointSize()))
-    # Leave space for Qt's built-in marker-to-text gap (~0.58 * pt) plus 3px left margin.
-    marker_gap = max(8.0, body_pt * 0.60)
-    return float(int(fm.horizontalAdvance(sample_marker) + marker_gap + 4.0))
+    body_point_size = _font_point_size(body_font)
+    # Leave space for Qt's built-in marker-to-text gap (~0.58 * pt) plus 4px left margin.
+    marker_gap = max(8.0, body_point_size * 0.60)
+    return float(int(metrics.horizontalAdvance(sample_marker) + marker_gap + 4.0))
 
 
-def _style_tables_and_blocks(
-    doc: SafeMarkdownDocument,
-    body_font: QFont,
-    code_font: QFont,
+def _style_tables(
+    document: QTextDocument,
+    body_point_size: float,
     palette: RichTextPalette,
     max_width: float,
-) -> None:
-    body_pt = body_font.pointSizeF()
-    if body_pt <= 0:
-        body_pt = float(max(1, body_font.pointSize()))
+) -> set[int]:
+    """Constrain Markdown tables to the card width and style their cells.
 
-    heading_top_margin = body_pt * 0.40
-    paragraph_bottom_margin = body_pt * 0.30
-    list_item_bottom_margin = body_pt * 0.12
-    table_pt = body_pt * 0.90
-    doc.setIndentWidth(_list_indent_width(doc, body_font))
-    cursor = QTextCursor(doc)
+    Parameters
+    ----------
+    document : QTextDocument
+        Parsed Markdown document to mutate in place.
+    body_point_size : float
+        Base body font size in points.
+    palette : RichTextPalette
+        Active border and header fill colors.
+    max_width : float
+        Available card body width in pixels.
+
+    Returns
+    -------
+    set[int]
+        Block numbers belonging to table cells so block-margin styling can
+        skip vertical paragraph spacing inside tables.
+    """
+    table_point_size = body_point_size * TABLE_FONT_SCALE
     table_block_numbers: set[int] = set()
 
-    for frame in doc.rootFrame().childFrames():
+    for frame in document.rootFrame().childFrames():
         if not isinstance(frame, QTextTable):
             continue
 
-        cols = max(1, frame.columns())
-        tf = QTextTableFormat()
-        tf.setBorder(0.75)
-        tf.setBorderBrush(palette.table_border)
-        tf.setBorderStyle(QTextFrameFormat.BorderStyle_Solid)
-        tf.setBorderCollapse(True)
-        tf.setCellPadding(max(2.5, body_pt * 0.22))
-        tf.setCellSpacing(0.0)
-        tf.setTopMargin(3.0)
-        tf.setBottomMargin(3.0)
-        tf.setWidth(QTextLength(QTextLength.FixedLength, max(10.0, max_width - 2.0)))
-        tf.setColumnWidthConstraints(
-            [QTextLength(QTextLength.PercentageLength, 100.0 / cols) for _ in range(cols)]
+        column_count = max(1, frame.columns())
+        table_format = QTextTableFormat()
+        table_format.setBorder(0.75)
+        table_format.setBorderBrush(palette.table_border)
+        table_format.setBorderStyle(QTextFrameFormat.BorderStyle_Solid)
+        table_format.setBorderCollapse(True)
+        table_format.setCellPadding(max(2.5, body_point_size * 0.22))
+        table_format.setCellSpacing(0.0)
+        table_format.setTopMargin(3.0)
+        table_format.setBottomMargin(3.0)
+        table_format.setWidth(QTextLength(QTextLength.FixedLength, max(10.0, max_width - 2.0)))
+        table_format.setColumnWidthConstraints(
+            [
+                QTextLength(QTextLength.PercentageLength, 100.0 / column_count)
+                for _ in range(column_count)
+            ]
         )
-        frame.setFormat(tf)
+        frame.setFormat(table_format)
 
         for row in range(frame.rows()):
-            for col in range(frame.columns()):
-                cell = frame.cellAt(row, col)
+            for column in range(frame.columns()):
+                cell = frame.cellAt(row, column)
                 if row == 0:
-                    cell_fmt = cell.format()
-                    cell_fmt.setBackground(palette.table_header_bg)
-                    cell.setFormat(cell_fmt)
-                it = cell.begin()
-                while not it.atEnd():
-                    b = it.currentBlock()
-                    if b.isValid():
-                        table_block_numbers.add(b.blockNumber())
-                        b_len = len(b.text())
-                        if b_len:
-                            c_cur = QTextCursor(b)
-                            c_cur.setPosition(b.position() + b_len, QTextCursor.KeepAnchor)
-                            cell_text_fmt = QTextCharFormat()
-                            cell_text_fmt.setFontPointSize(table_pt)
-                            if row == 0:
-                                cell_text_fmt.setFontWeight(QFont.DemiBold)
-                            c_cur.mergeCharFormat(cell_text_fmt)
-                    it += 1
+                    cell_format = cell.format()
+                    cell_format.setBackground(palette.table_header_bg)
+                    cell.setFormat(cell_format)
 
-    blockquote_runs: list[tuple[int, int, int]] = []
+                iterator = cell.begin()
+                while not iterator.atEnd():
+                    cell_block = iterator.currentBlock()
+                    if cell_block.isValid():
+                        table_block_numbers.add(cell_block.blockNumber())
+                        text_length = len(cell_block.text())
+                        if text_length:
+                            cell_cursor = QTextCursor(cell_block)
+                            cell_cursor.setPosition(
+                                cell_block.position() + text_length,
+                                QTextCursor.KeepAnchor,
+                            )
+                            cell_text_format = QTextCharFormat()
+                            cell_text_format.setFontPointSize(table_point_size)
+                            if row == 0:
+                                cell_text_format.setFontWeight(QFont.DemiBold)
+                            cell_cursor.mergeCharFormat(cell_text_format)
+                    iterator += 1
+
+    return table_block_numbers
+
+
+def _style_heading_block(
+    cursor: QTextCursor,
+    block: QTextBlock,
+    block_format: QTextBlockFormat,
+    body_font: QFont,
+    body_point_size: float,
+    palette: RichTextPalette,
+) -> None:
+    """Apply exact relative sizing, weight, and spacing to a Markdown heading.
+
+    Parameters
+    ----------
+    cursor : QTextCursor
+        Reusable cursor positioned on ``document``.
+    block : QTextBlock
+        Heading block to style.
+    block_format : QTextBlockFormat
+        Mutable block format copied from ``block``.
+    body_font : QFont
+        Base body font supplying the family name.
+    body_point_size : float
+        Base body font size in points.
+    palette : RichTextPalette
+        Active heading foreground color.
+
+    Returns
+    -------
+    None
+    """
+    heading_level = block_format.headingLevel()
+    block_format.setTopMargin(body_point_size * 0.40 if block.blockNumber() > 0 else 0.0)
+    block_format.setBottomMargin(body_point_size * 0.16)
+    cursor.setPosition(block.position())
+    cursor.setBlockFormat(block_format)
+
+    scale = HEADING_SCALES.get(heading_level, 1.00)
+    char_format = QTextCharFormat()
+    char_format.setFontFamilies([body_font.family()])
+    # Clear Qt's Markdown heading size adjustment so the explicit point size is exact.
+    char_format.setProperty(QTextFormat.FontSizeAdjustment, 0)
+    char_format.setFontPointSize(body_point_size * scale)
+    char_format.setFontWeight(QFont.DemiBold)
+    char_format.setForeground(palette.heading)
+
+    cursor.setPosition(block.position())
+    cursor.setBlockCharFormat(char_format)
+    text_length = len(block.text())
+    if text_length:
+        cursor.setPosition(block.position())
+        cursor.setPosition(block.position() + text_length, QTextCursor.KeepAnchor)
+        cursor.mergeCharFormat(char_format)
+
+
+def _style_inline_fragments(
+    cursor: QTextCursor,
+    block: QTextBlock,
+    body_font: QFont,
+    code_font: QFont,
+    palette: RichTextPalette,
+) -> None:
+    """Style inline code spans and hyperlinks inside a non-heading block.
+
+    Parameters
+    ----------
+    cursor : QTextCursor
+        Reusable cursor positioned on ``document``.
+    block : QTextBlock
+        Paragraph, list item, blockquote, or table cell block.
+    body_font : QFont
+        Base card body font.
+    code_font : QFont
+        Monospace font for inline code fragments.
+    palette : RichTextPalette
+        Active inline code and link colors.
+
+    Returns
+    -------
+    None
+    """
+    iterator = block.begin()
+    while not iterator.atEnd():
+        fragment = iterator.fragment()
+        if fragment.isValid():
+            fragment_format = fragment.charFormat()
+            cursor.setPosition(fragment.position())
+            cursor.setPosition(fragment.position() + fragment.length(), QTextCursor.KeepAnchor)
+
+            updated_format = QTextCharFormat()
+            if fragment_format.fontFixedPitch():
+                updated_format.setFont(code_font)
+                updated_format.setBackground(palette.inline_code_bg)
+                updated_format.setForeground(palette.inline_code_fg)
+            else:
+                updated_format.setFontFamilies([body_font.family()])
+                if fragment_format.isAnchor():
+                    updated_format.setForeground(palette.link_fg)
+            cursor.mergeCharFormat(updated_format)
+
+        iterator += 1
+
+
+def _style_blocks_and_decorations(
+    document: SafeMarkdownDocument,
+    body_font: QFont,
+    code_font: QFont,
+    palette: RichTextPalette,
+    table_blocks: set[int],
+) -> None:
+    """Apply block spacing, headings, inline styling, and track decorations.
+
+    Qt's built-in horizontal rules and blockquote borders ignore card theme
+    colors, so this pass strips Qt's rule property and records exact block
+    ranges on ``document`` for custom painting during ``draw_body()``.
+
+    Parameters
+    ----------
+    document : SafeMarkdownDocument
+        Parsed document whose non-code blocks are styled in place.
+    body_font : QFont
+        Base card body font.
+    code_font : QFont
+        Monospace font for inline code spans.
+    palette : RichTextPalette
+        Active typography and chrome colors.
+    table_blocks : set[int]
+        Block numbers inside Markdown tables that must keep zero bottom margin.
+
+    Returns
+    -------
+    None
+    """
+    body_point_size = _font_point_size(body_font)
+    paragraph_bottom_margin = body_point_size * 0.30
+    list_item_bottom_margin = body_point_size * 0.12
+
+    document.setIndentWidth(_list_indent_width(document, body_font))
+    cursor = QTextCursor(document)
+
+    blockquote_runs: list[BlockquoteSpan] = []
     rule_blocks: list[int] = []
     open_quotes: dict[int, int] = {}
 
-    def close_quotes_above(level: int, end_bnum: int) -> None:
+    def close_quotes_above(active_depth: int, closing_block: int) -> None:
         for depth in sorted(list(open_quotes.keys()), reverse=True):
-            if depth > level:
-                blockquote_runs.append((depth, open_quotes.pop(depth), end_bnum))
+            if depth > active_depth:
+                start_block = open_quotes.pop(depth)
+                blockquote_runs.append(BlockquoteSpan(depth, start_block, closing_block))
 
-    prev_bnum = 0
-    block = doc.begin()
+    previous_block = 0
+    block = document.begin()
     while block.isValid():
-        bf = block.blockFormat()
-        bnum = block.blockNumber()
+        block_format = block.blockFormat()
+        block_number = block.blockNumber()
 
-        if bf.stringProperty(QTextFormat.BlockCodeFence):
-            close_quotes_above(0, prev_bnum)
-            prev_bnum = bnum
+        if block_format.stringProperty(QTextFormat.BlockCodeFence):
+            close_quotes_above(0, previous_block)
+            previous_block = block_number
             block = block.next()
             continue
 
-        if bf.hasProperty(QTextFormat.BlockTrailingHorizontalRulerWidth):
-            close_quotes_above(0, prev_bnum)
-            bf.clearProperty(QTextFormat.BlockTrailingHorizontalRulerWidth)
-            bf.setTopMargin(4.0)
-            bf.setBottomMargin(4.0)
-            bf.setLineHeight(6.0, QTextBlockFormat.FixedHeight.value)
+        if block_format.hasProperty(QTextFormat.BlockTrailingHorizontalRulerWidth):
+            close_quotes_above(0, previous_block)
+            block_format.clearProperty(QTextFormat.BlockTrailingHorizontalRulerWidth)
+            block_format.setTopMargin(4.0)
+            block_format.setBottomMargin(4.0)
+            block_format.setLineHeight(6.0, QTextBlockFormat.FixedHeight.value)
             cursor.setPosition(block.position())
-            cursor.setBlockFormat(bf)
-            rule_blocks.append(bnum)
-            prev_bnum = bnum
+            cursor.setBlockFormat(block_format)
+            rule_blocks.append(block_number)
+            previous_block = block_number
             block = block.next()
             continue
 
-        quote_level = bf.intProperty(QTextFormat.BlockQuoteLevel)
-        close_quotes_above(quote_level, prev_bnum)
-        if quote_level > 0:
-            for depth in range(1, quote_level + 1):
-                open_quotes.setdefault(depth, bnum)
-            bf.setLeftMargin(10.0 * quote_level)
-            bf.setRightMargin(0.0)
+        quote_depth = block_format.intProperty(QTextFormat.BlockQuoteLevel)
+        close_quotes_above(quote_depth, previous_block)
+        if quote_depth > 0:
+            for depth in range(1, quote_depth + 1):
+                open_quotes.setdefault(depth, block_number)
+            block_format.setLeftMargin(BLOCKQUOTE_STEP_PX * quote_depth)
+            block_format.setRightMargin(0.0)
 
-        level = bf.headingLevel()
-        in_table = bnum in table_block_numbers
-        in_list = block.textList() is not None
-        if level > 0:
-            bf.setTopMargin(heading_top_margin if bnum > 0 else 0.0)
-            bf.setBottomMargin(body_pt * 0.16)
-            cursor.setPosition(block.position())
-            cursor.setBlockFormat(bf)
-
-            scale = _HEADING_SCALES.get(level, 1.00)
-            fmt = QTextCharFormat()
-            fmt.setFontFamilies([body_font.family()])
-            # Clear Qt's Markdown heading size adjustment so point size is exact.
-            fmt.setProperty(QTextFormat.FontSizeAdjustment, 0)
-            fmt.setFontPointSize(body_pt * scale)
-            fmt.setFontWeight(QFont.DemiBold)
-            fmt.setForeground(palette.heading)
-            cursor.setPosition(block.position())
-            cursor.setBlockCharFormat(fmt)
-            text_len = len(block.text())
-            if text_len:
-                cursor.setPosition(block.position())
-                cursor.setPosition(block.position() + text_len, QTextCursor.KeepAnchor)
-                cursor.mergeCharFormat(fmt)
+        if block_format.headingLevel() > 0:
+            _style_heading_block(
+                cursor,
+                block,
+                block_format,
+                body_font,
+                body_point_size,
+                palette,
+            )
         else:
-            bf.setTopMargin(0.0)
-            if in_table:
-                bf.setBottomMargin(0.0)
-            elif in_list:
-                bf.setBottomMargin(list_item_bottom_margin)
+            block_format.setTopMargin(0.0)
+            if block_number in table_blocks:
+                block_format.setBottomMargin(0.0)
+            elif block.textList() is not None:
+                block_format.setBottomMargin(list_item_bottom_margin)
             else:
-                bf.setBottomMargin(paragraph_bottom_margin)
+                block_format.setBottomMargin(paragraph_bottom_margin)
+
             cursor.setPosition(block.position())
-            cursor.setBlockFormat(bf)
+            cursor.setBlockFormat(block_format)
+            _style_inline_fragments(cursor, block, body_font, code_font, palette)
 
-            it = block.begin()
-            while not it.atEnd():
-                frag = it.fragment()
-                if frag.isValid():
-                    frag_fmt = frag.charFormat()
-                    cursor.setPosition(frag.position())
-                    cursor.setPosition(frag.position() + frag.length(), QTextCursor.KeepAnchor)
-                    if frag_fmt.fontFixedPitch():
-                        fmt = QTextCharFormat()
-                        fmt.setFont(code_font)
-                        fmt.setBackground(palette.inline_code_bg)
-                        fmt.setForeground(palette.inline_code_fg)
-                        cursor.mergeCharFormat(fmt)
-                    else:
-                        fmt = QTextCharFormat()
-                        fmt.setFontFamilies([body_font.family()])
-                        if frag_fmt.isAnchor():
-                            fmt.setForeground(palette.link_fg)
-                        cursor.mergeCharFormat(fmt)
-                it += 1
-
-        prev_bnum = bnum
+        previous_block = block_number
         block = block.next()
 
-    close_quotes_above(0, prev_bnum)
+    close_quotes_above(0, previous_block)
+    document.blockquote_runs = blockquote_runs
+    document.rule_blocks = rule_blocks
 
-    doc.blockquote_runs = blockquote_runs
-    doc.rule_blocks = rule_blocks
 
+def _last_clean_line_bottom(document: QTextDocument, max_height: float) -> float:
+    """Find the lowest line bottom that fits cleanly inside ``max_height``.
 
-def _last_clean_line_bottom(doc: QTextDocument, max_height: float) -> float:
-    bottom = 0.0
-    doc_layout = doc.documentLayout()
-    block = doc.begin()
+    Parameters
+    ----------
+    document : QTextDocument
+        Laid-out document whose visual lines are inspected.
+    max_height : float
+        Available vertical height in pixels above the overflow ellipsis.
+
+    Returns
+    -------
+    float
+        Clip height in pixels that avoids slicing through a line of text.
+    """
+    clean_bottom = 0.0
+    document_layout = document.documentLayout()
+
+    block = document.begin()
     while block.isValid():
-        pos_y = doc_layout.blockBoundingRect(block).top()
-        layout = block.layout()
-        if pos_y <= max_height:
-            for i in range(layout.lineCount()):
-                line = layout.lineAt(i)
-                line_bottom = pos_y + line.position().y() + line.height()
+        block_top = document_layout.blockBoundingRect(block).top()
+        block_layout = block.layout()
+        if block_top <= max_height:
+            for line_index in range(block_layout.lineCount()):
+                line = block_layout.lineAt(line_index)
+                line_bottom = block_top + line.position().y() + line.height()
                 if line_bottom <= max_height:
-                    bottom = max(bottom, line_bottom)
+                    clean_bottom = max(clean_bottom, line_bottom)
         block = block.next()
-    return bottom if bottom > 0 else max_height
+
+    return clean_bottom if clean_bottom > 0 else max_height
+
+
+def _draw_decorations(
+    painter: QPainter,
+    document: SafeMarkdownDocument,
+    palette: RichTextPalette,
+    width: float,
+) -> None:
+    """Paint custom blockquote vertical bars and horizontal divider rules.
+
+    Parameters
+    ----------
+    painter : QPainter
+        Active painter translated into document coordinates.
+    document : SafeMarkdownDocument
+        Styled document carrying ``blockquote_runs`` and ``rule_blocks``.
+    palette : RichTextPalette
+        Active chrome colors.
+    width : float
+        Document width in pixels for horizontal rules.
+
+    Returns
+    -------
+    None
+    """
+    document_layout = document.documentLayout()
+
+    if document.blockquote_runs:
+        bar_pen = QPen(palette.blockquote_border, 2.0)
+        bar_pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(bar_pen)
+        for span in document.blockquote_runs:
+            start_rect = document_layout.blockBoundingRect(
+                document.findBlockByNumber(span.start_block)
+            )
+            end_rect = document_layout.blockBoundingRect(
+                document.findBlockByNumber(span.end_block)
+            )
+            bar_x = (span.depth - 1) * BLOCKQUOTE_STEP_PX + 2.0
+            painter.drawLine(
+                int(round(bar_x)),
+                int(round(start_rect.top() + 2.0)),
+                int(round(bar_x)),
+                int(round(end_rect.bottom() - 2.0)),
+            )
+
+    if document.rule_blocks:
+        painter.setPen(QPen(palette.rule_color, 1.0))
+        for block_number in document.rule_blocks:
+            rule_rect = document_layout.blockBoundingRect(
+                document.findBlockByNumber(block_number)
+            )
+            mid_y = (rule_rect.top() + rule_rect.bottom()) * 0.5
+            painter.drawLine(0, int(round(mid_y)), int(round(width)), int(round(mid_y)))
 
 
 class RichTextCache:
-    """Bounded cache for parsed, styled, and highlighted QTextDocuments."""
+    """Bounded LRU cache for parsed, styled, and highlighted QTextDocuments.
 
-    def __init__(self, max_docs: int = _MAX_DOC_CACHE):
+    Attributes
+    ----------
+    max_docs : int
+        Maximum number of laid-out documents kept in memory.
+    """
+
+    def __init__(self, max_docs: int = MAX_CACHED_DOCUMENTS):
+        """Initialize an empty document cache.
+
+        Parameters
+        ----------
+        max_docs : int, optional
+            Upper bound on cached ``(document, palette)`` entries.
+        """
         self.max_docs = max_docs
         self._docs: OrderedDict[tuple, tuple[SafeMarkdownDocument, RichTextPalette]] = OrderedDict()
 
@@ -727,26 +1083,47 @@ class RichTextCache:
         palette: RichTextPalette,
         width: float,
     ) -> SafeMarkdownDocument:
-        """Parse Markdown and build a styled, wrapped document."""
-        doc = SafeMarkdownDocument()
-        doc.setDocumentMargin(0.0)
-        doc.setDefaultFont(body_font)
+        """Parse Markdown and run all styling passes for a target card width.
 
-        option = doc.defaultTextOption()
-        option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
-        doc.setDefaultTextOption(option)
+        Parameters
+        ----------
+        source : str
+            Raw card Markdown source.
+        body_font : QFont
+            Base card body font.
+        palette : RichTextPalette
+            Theme-aware rich-text colors.
+        width : float
+            Layout width in pixels.
 
-        prepared = _preserve_line_breaks(source)
-        doc.setMarkdown(
-            prepared,
+        Returns
+        -------
+        SafeMarkdownDocument
+            Laid-out document ready for painting.
+        """
+        document = SafeMarkdownDocument()
+        document.setDocumentMargin(0.0)
+        document.setDefaultFont(body_font)
+
+        text_option = document.defaultTextOption()
+        text_option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        document.setDefaultTextOption(text_option)
+
+        prepared_markdown = _preserve_line_breaks(source)
+        document.setMarkdown(
+            prepared_markdown,
             QTextDocument.MarkdownDialectGitHub | QTextDocument.MarkdownNoHTML,
         )
 
+        body_point_size = _font_point_size(body_font)
         code_font = _code_font_for(body_font)
-        _highlight_code_blocks(doc, palette, code_font)
-        _style_tables_and_blocks(doc, body_font, code_font, palette, width)
-        doc.setTextWidth(width)
-        return doc
+
+        _highlight_code_blocks(document, palette, code_font)
+        table_blocks = _style_tables(document, body_point_size, palette, width)
+        _style_blocks_and_decorations(document, body_font, code_font, palette, table_blocks)
+        document.setTextWidth(width)
+
+        return document
 
     def get_document(
         self,
@@ -756,23 +1133,44 @@ class RichTextCache:
         selected: bool,
         width: float,
     ) -> tuple[SafeMarkdownDocument, RichTextPalette]:
-        """Return a cached document matching source, font, width, and theme."""
+        """Return a cached document matching source, font, width, and theme.
+
+        Parameters
+        ----------
+        source : str
+            Raw card Markdown source.
+        body_font : QFont
+            Base card body font.
+        theme : ThemeColors
+            Active overlay theme.
+        selected : bool
+            Whether the card is currently selected.
+        width : float
+            Target card body width in pixels.
+
+        Returns
+        -------
+        tuple[SafeMarkdownDocument, RichTextPalette]
+            Cached document and the resolved palette used to build it.
+        """
         palette = RichTextPalette.from_theme(theme, selected)
         width_px = max(1, int(width))
-        key = (
+        cache_key = (
             source,
             body_font.family(),
             body_font.pointSizeF(),
             width_px,
             palette.cache_key,
         )
-        if key in self._docs:
-            self._docs.move_to_end(key)
-            return self._docs[key]
 
-        doc = self.build_document(source, body_font, palette, float(width_px))
-        entry = (doc, palette)
-        _lru_put(self._docs, key, entry, self.max_docs)
+        if cache_key in self._docs:
+            self._docs.move_to_end(cache_key)
+            return self._docs[cache_key]
+
+        document = self.build_document(source, body_font, palette, float(width_px))
+        entry = (document, palette)
+        _lru_put(self._docs, cache_key, entry, self.max_docs)
+
         return entry
 
     def draw_body(
@@ -786,59 +1184,61 @@ class RichTextCache:
         scroll_y: float = 0.0,
         show_ellipsis: bool = True,
     ) -> float:
-        """Draw a card body inside ``rect`` and return full document height."""
+        """Draw a card body inside ``rect`` and return full document height.
+
+        Parameters
+        ----------
+        painter : QPainter
+            Active painter targeting the card or preview surface.
+        source : str
+            Raw card Markdown source.
+        rect : QRectF
+            Destination bounding rectangle in painter coordinates.
+        body_font : QFont
+            Base card body font.
+        theme : ThemeColors
+            Active overlay theme.
+        selected : bool
+            Whether the card is currently selected.
+        scroll_y : float, optional
+            Vertical scroll offset in pixels used by the editor preview.
+        show_ellipsis : bool, optional
+            Clip to whole lines and paint a trailing ellipsis when overflowing.
+
+        Returns
+        -------
+        float
+            Full laid-out document height in pixels.
+        """
         if rect.width() <= 1 or rect.height() <= 1:
             return 0.0
 
-        doc, palette = self.get_document(source, body_font, theme, selected, rect.width())
-        full_height = doc.size().height()
+        document, palette = self.get_document(source, body_font, theme, selected, rect.width())
+        full_height = document.size().height()
         overflows = show_ellipsis and scroll_y <= 0.0 and full_height > rect.height() + 0.5
-        clip_h = rect.height()
+
+        clip_height = rect.height()
         if overflows:
-            ellipsis_h = QFontMetricsF(body_font).lineSpacing()
-            clip_h = _last_clean_line_bottom(doc, max(0.0, rect.height() - ellipsis_h))
+            ellipsis_height = QFontMetricsF(body_font).lineSpacing()
+            clip_height = _last_clean_line_bottom(document, max(0.0, rect.height() - ellipsis_height))
 
         painter.save()
-        painter.setClipRect(QRectF(rect.left(), rect.top(), rect.width(), clip_h))
+        painter.setClipRect(QRectF(rect.left(), rect.top(), rect.width(), clip_height))
         painter.translate(rect.left(), rect.top() - scroll_y)
-        clip_rect = QRectF(0.0, max(0.0, scroll_y), rect.width(), clip_h)
 
-        doc_layout = doc.documentLayout()
         context = QAbstractTextDocumentLayout.PaintContext()
-        context.clip = clip_rect
+        context.clip = QRectF(0.0, max(0.0, scroll_y), rect.width(), clip_height)
         context.palette.setColor(QPalette.Text, palette.text)
-        doc_layout.draw(painter, context)
-
-        if doc.blockquote_runs:
-            bar_pen = QPen(palette.blockquote_border, 2.0)
-            bar_pen.setCapStyle(Qt.RoundCap)
-            painter.setPen(bar_pen)
-            for level, start_num, end_num in doc.blockquote_runs:
-                start_rect = doc_layout.blockBoundingRect(doc.findBlockByNumber(start_num))
-                end_rect = doc_layout.blockBoundingRect(doc.findBlockByNumber(end_num))
-                x = (level - 1) * 10.0 + 2.0
-                painter.drawLine(
-                    int(round(x)),
-                    int(round(start_rect.top() + 2.0)),
-                    int(round(x)),
-                    int(round(end_rect.bottom() - 2.0)),
-                )
-
-        if doc.rule_blocks:
-            painter.setPen(QPen(palette.rule_color, 1.0))
-            for bnum in doc.rule_blocks:
-                r = doc_layout.blockBoundingRect(doc.findBlockByNumber(bnum))
-                y = (r.top() + r.bottom()) * 0.5
-                painter.drawLine(0, int(round(y)), int(round(rect.width())), int(round(y)))
-
+        document.documentLayout().draw(painter, context)
+        _draw_decorations(painter, document, palette, rect.width())
         painter.restore()
 
         if overflows:
             ellipsis_rect = QRectF(
                 rect.left(),
-                rect.top() + clip_h,
+                rect.top() + clip_height,
                 rect.width(),
-                max(0.0, rect.bottom() - (rect.top() + clip_h)),
+                max(0.0, rect.bottom() - (rect.top() + clip_height)),
             )
             painter.setPen(QPen(palette.overflow_fg))
             painter.setFont(body_font)
