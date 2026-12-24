@@ -18,6 +18,7 @@ Select a card, then press `Enter` to copy its text and close the menu.
 | `Ctrl+K` | Toggle keyboard shortcut reference |
 | `Ctrl+E` | Edit the selected card |
 | `Ctrl+N` | Create a card in the current deck |
+| `Ctrl+T` | Create a new deck and its first card |
 | `Ctrl+Shift+N` | Create a card populated from the clipboard |
 | `Ctrl+M` | Move the selected card to another deck |
 | `Alt+Arrows` or `Alt+H/J/K/L` | Swap the selected card with a neighbor |

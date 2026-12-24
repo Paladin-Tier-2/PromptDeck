@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QPainter,
     QPalette,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -28,7 +29,7 @@ from .editor import CardEditorOverlay
 from .ipc import socket_path
 from .keybindings import KEYBINDING_GROUPS, KeybindingsOverlay
 from .rich_text import RichTextCache
-from .selector import QuickSelector, SelectorItem
+from .selector import QuickSelector, SelectorItem, TextPrompt
 from .storage import (
     ArchivedCard,
     LoadedSources,
@@ -37,6 +38,7 @@ from .storage import (
     apply_undo,
     archive_card,
     create_card,
+    create_deck,
     load_archived_cards,
     move_card,
     restore_archived_card,
@@ -47,7 +49,8 @@ from .storage import (
 )
 
 IS_WINDOWS = sys.platform == "win32"
-SWAP_ANIMATION_MS = 160
+SWAP_ANIMATION_MS = 140
+SWAP_GLOW_PAD = 12
 
 
 @dataclass(frozen=True)
@@ -237,6 +240,10 @@ class PromptDeck(QWidget):
         self._swap_animation: QVariantAnimation | None = None
         self._swap_pair: tuple[int, int] | None = None
         self._swap_progress = 1.0
+        self._swap_bg_pixmap: QPixmap | None = None
+        self._swap_prev_pixmap: QPixmap | None = None
+        self._swap_moving_pixmap: QPixmap | None = None
+        self._swap_slot_rects: list[QRectF] = []
 
         if embedded:
             self.setFocusPolicy(Qt.NoFocus)
@@ -558,6 +565,87 @@ class PromptDeck(QWidget):
             body_size=self.card_body_font_size(),
         )
 
+    def open_new_deck_prompt(self) -> None:
+        """Prompt for a new deck name, then open the editor for its first card.
+
+        Returns
+        -------
+        None
+        """
+        if self.embedded or self.deck_finder_open:
+            return
+        try:
+            self._ensure_sources()
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+            return
+
+        origin_deck_index = self.deck_index
+        origin_card_index = self.card_index
+
+        def submit_name(raw_name: str) -> str | None:
+            clean_name = raw_name.strip()
+            if not clean_name:
+                return "Deck name cannot be empty"
+            if any(deck.name.casefold() == clean_name.casefold() for deck in self.decks):
+                return f"Deck '{clean_name}' already exists"
+
+            def save_first_card(title: str, key: str, body: str) -> str | None:
+                try:
+                    sources = self.sources or self._ensure_sources()
+                    undo = create_deck(
+                        self.deck_source,
+                        sources,
+                        clean_name,
+                        title,
+                        key,
+                        body,
+                    )
+                    self.undo_stack.append(
+                        replace(
+                            undo,
+                            deck_index=origin_deck_index,
+                            card_index=origin_card_index,
+                        )
+                    )
+                    self._reload_sources()
+                    new_index = next(
+                        (
+                            index
+                            for index, deck in enumerate(self.decks)
+                            if deck.name == clean_name
+                        ),
+                        len(self.decks) - 1,
+                    )
+                    self.deck_index = new_index
+                    self.card_index = 0
+                    self._close_modal()
+                    self._notify(f"Created deck '{clean_name}'")
+                    return None
+                except Exception as exc:
+                    return str(exc)
+
+            self._close_modal()
+            self.active_modal = CardEditorOverlay(
+                self,
+                self.theme,
+                self.rich_text,
+                on_save=save_first_card,
+                on_cancel=self._close_modal,
+                focus_title=True,
+                body_size=self.card_body_font_size(),
+            )
+            return None
+
+        self._close_modal()
+        self.active_modal = TextPrompt(
+            self,
+            self.theme,
+            placeholder="New deck name...",
+            on_submit=submit_name,
+            on_cancel=self._close_modal,
+        )
+
     def archive_selected(self) -> None:
         """Archive the selected card immediately without a confirmation dialog.
 
@@ -727,7 +815,7 @@ class PromptDeck(QWidget):
         )
 
     def _stop_swap_animation(self) -> None:
-        """Stop any in-flight card-swap animation immediately.
+        """Stop any in-flight card-swap animation and release cached pixmaps.
 
         Returns
         -------
@@ -739,9 +827,75 @@ class PromptDeck(QWidget):
             self._swap_animation = None
         self._swap_pair = None
         self._swap_progress = 1.0
+        self._swap_bg_pixmap = None
+        self._swap_prev_pixmap = None
+        self._swap_moving_pixmap = None
+        self._swap_slot_rects = []
+
+    def _card_slot_rects(self) -> list[QRectF]:
+        """Compute the grid slot rectangles for all cards in the active deck.
+
+        Returns
+        -------
+        list[QRectF]
+            One bounding rectangle per card in display order.
+        """
+        count = len(self.deck.cards)
+        columns, rows = self.grid_dimensions(count)
+
+        margin_x = max(42, self.width() * 0.055)
+        margin_y = max(42, self.height() * 0.075)
+        gap = max(18, min(self.width(), self.height()) * 0.026)
+
+        tile_w = (self.width() - margin_x * 2 - gap * (columns - 1)) / columns
+        tile_h = (self.height() - margin_y * 2 - gap * (rows - 1)) / rows
+
+        return [
+            QRectF(
+                margin_x + (index % columns) * (tile_w + gap),
+                margin_y + (index // columns) * (tile_h + gap),
+                tile_w,
+                tile_h,
+            )
+            for index in range(count)
+        ]
+
+    def _render_card_pixmap(self, index: int, slot_rect: QRectF, dpr: float) -> QPixmap:
+        """Rasterize a single card (with selection glow padding) into a pixmap.
+
+        Parameters
+        ----------
+        index : int
+            Card index inside the active deck.
+        slot_rect : QRectF
+            Card dimensions used for layout scaling.
+        dpr : float
+            Device pixel ratio of the overlay window.
+
+        Returns
+        -------
+        QPixmap
+            HiDPI pixmap ready for fast blitting during swap animation frames.
+        """
+        logical_w = int(math.ceil(slot_rect.width() + SWAP_GLOW_PAD * 2))
+        logical_h = int(math.ceil(slot_rect.height() + SWAP_GLOW_PAD * 2))
+        pixmap = QPixmap(int(round(logical_w * dpr)), int(round(logical_h * dpr)))
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.transparent)
+
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        local_rect = QRectF(SWAP_GLOW_PAD, SWAP_GLOW_PAD, slot_rect.width(), slot_rect.height())
+        self.draw_card(painter, index, local_rect)
+        painter.end()
+
+        return pixmap
 
     def _start_swap_animation(self, previous_index: int, target_index: int) -> None:
-        """Animate two swapped cards gliding into their new grid slots.
+        """Pre-render swap layers into pixmaps and animate the card glide.
+
+        Pre-rendering avoids re-running ``QTextDocument`` layout/painting on
+        every frame so the glide stays smooth even on HiDPI 240Hz displays.
 
         Parameters
         ----------
@@ -755,6 +909,39 @@ class PromptDeck(QWidget):
         None
         """
         self._stop_swap_animation()
+        slot_rects = self._card_slot_rects()
+        if not (0 <= previous_index < len(slot_rects) and 0 <= target_index < len(slot_rects)):
+            return
+
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        bg_pixmap = QPixmap(
+            int(round(max(1, self.width()) * dpr)),
+            int(round(max(1, self.height()) * dpr)),
+        )
+        bg_pixmap.setDevicePixelRatio(dpr)
+        bg_pixmap.fill(Qt.transparent)
+
+        bg_painter = QPainter(bg_pixmap)
+        bg_painter.setRenderHint(QPainter.Antialiasing)
+        if not self.embedded:
+            self.draw_header(bg_painter)
+        for index, rect in enumerate(slot_rects):
+            if index not in (previous_index, target_index):
+                self.draw_card(bg_painter, index, rect)
+        bg_painter.end()
+
+        self._swap_slot_rects = slot_rects
+        self._swap_bg_pixmap = bg_pixmap
+        self._swap_prev_pixmap = self._render_card_pixmap(
+            previous_index,
+            slot_rects[previous_index],
+            dpr,
+        )
+        self._swap_moving_pixmap = self._render_card_pixmap(
+            target_index,
+            slot_rects[target_index],
+            dpr,
+        )
         self._swap_pair = (previous_index, target_index)
         self._swap_progress = 0.0
 
@@ -784,17 +971,13 @@ class PromptDeck(QWidget):
         self.update()
 
     def _on_swap_animation_finished(self) -> None:
-        """Clear swap animation state once both cards reach their final slots.
+        """Clear swap animation state and cached pixmaps once finished.
 
         Returns
         -------
         None
         """
-        self._swap_pair = None
-        self._swap_progress = 1.0
-        if self._swap_animation is not None:
-            self._swap_animation.deleteLater()
-            self._swap_animation = None
+        self._stop_swap_animation()
         self.update()
 
     def swap_selected_card(self, delta: int) -> None:
@@ -963,6 +1146,9 @@ class PromptDeck(QWidget):
                 return
             if key == Qt.Key_N:
                 self.open_new_card_editor(from_clipboard=bool(mods & Qt.ShiftModifier))
+                return
+            if key == Qt.Key_T:
+                self.open_new_deck_prompt()
                 return
             if key == Qt.Key_D:
                 self.archive_selected()
@@ -1334,6 +1520,27 @@ class PromptDeck(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
+        if (
+            self._swap_pair is not None
+            and self._swap_bg_pixmap is not None
+            and self._swap_prev_pixmap is not None
+            and self._swap_moving_pixmap is not None
+        ):
+            previous_index, target_index = self._swap_pair
+            prev_rect = self._swap_slot_rects[previous_index]
+            target_rect = self._swap_slot_rects[target_index]
+            progress = self._swap_progress
+
+            painter.drawPixmap(0, 0, self._swap_bg_pixmap)
+            displaced_x = target_rect.x() + (prev_rect.x() - target_rect.x()) * progress - SWAP_GLOW_PAD
+            displaced_y = target_rect.y() + (prev_rect.y() - target_rect.y()) * progress - SWAP_GLOW_PAD
+            moving_x = prev_rect.x() + (target_rect.x() - prev_rect.x()) * progress - SWAP_GLOW_PAD
+            moving_y = prev_rect.y() + (target_rect.y() - prev_rect.y()) * progress - SWAP_GLOW_PAD
+            painter.drawPixmap(int(round(displaced_x)), int(round(displaced_y)), self._swap_prev_pixmap)
+            painter.drawPixmap(int(round(moving_x)), int(round(moving_y)), self._swap_moving_pixmap)
+            self.draw_status(painter)
+            return
+
         if not self.embedded:
             self.draw_header(painter)
 
@@ -1470,62 +1677,15 @@ class PromptDeck(QWidget):
             )
 
     def draw_cards(self, painter: QPainter):
-        """Draw all cards for the active deck, interpolating any active swap.
+        """Draw all cards for the active deck.
 
         Parameters
         ----------
         painter : QPainter
             Painter used to draw on the widget.
         """
-        count = len(self.deck.cards)
-        columns, rows = self.grid_dimensions(count)
-
-        margin_x = max(42, self.width() * 0.055)
-        margin_y = max(42, self.height() * 0.075)
-        gap = max(18, min(self.width(), self.height()) * 0.026)
-
-        tile_w = (self.width() - margin_x * 2 - gap * (columns - 1)) / columns
-        tile_h = (self.height() - margin_y * 2 - gap * (rows - 1)) / rows
-
-        slot_rects = [
-            QRectF(
-                margin_x + (index % columns) * (tile_w + gap),
-                margin_y + (index // columns) * (tile_h + gap),
-                tile_w,
-                tile_h,
-            )
-            for index in range(count)
-        ]
-
-        animated_rects: dict[int, QRectF] = {}
-        draw_order = list(range(count))
-
-        if self._swap_pair is not None:
-            previous_index, target_index = self._swap_pair
-            if 0 <= previous_index < count and 0 <= target_index < count:
-                progress = self._swap_progress
-                prev_rect = slot_rects[previous_index]
-                target_rect = slot_rects[target_index]
-                # Slide the selected card from its old slot to its new slot, and vice versa.
-                animated_rects[target_index] = QRectF(
-                    prev_rect.x() + (target_rect.x() - prev_rect.x()) * progress,
-                    prev_rect.y() + (target_rect.y() - prev_rect.y()) * progress,
-                    tile_w,
-                    tile_h,
-                )
-                animated_rects[previous_index] = QRectF(
-                    target_rect.x() + (prev_rect.x() - target_rect.x()) * progress,
-                    target_rect.y() + (prev_rect.y() - target_rect.y()) * progress,
-                    tile_w,
-                    tile_h,
-                )
-                # Paint the moving selected card on top so it physically glides over its neighbor.
-                draw_order = [
-                    index for index in range(count) if index not in (previous_index, target_index)
-                ] + [previous_index, target_index]
-
-        for index in draw_order:
-            self.draw_card(painter, index, animated_rects.get(index, slot_rects[index]))
+        for index, card_rect in enumerate(self._card_slot_rects()):
+            self.draw_card(painter, index, card_rect)
 
     def grid_dimensions(self, count: int) -> tuple[int, int]:
         """Calculate a grid size for a number of cards.

@@ -616,6 +616,47 @@ class CardManagementTests(unittest.TestCase):
             self.assertEqual(widget.deck_index, 0)
             self.assertEqual([d.name for d in load_app_config(cfg_file).decks], ["AI", "Code"])
 
+    def test_ctrl_t_creates_new_deck_with_first_card_and_undoes(self):
+        from promptdeck.selector import TextPrompt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            widget, cfg_file = self.make_overlay(root)
+            widget.show()
+            widget.has_been_active = True
+
+            send_key(widget, Qt.Key_T, "t", Qt.ControlModifier)
+            prompt = widget.active_modal
+            self.assertIsInstance(prompt, TextPrompt)
+
+            # Duplicate deck name shows error without closing prompt.
+            prompt.value = "AI"
+            send_key(prompt, Qt.Key_Return)
+            self.assertIn("already exists", prompt.error_text)
+            self.assertIs(widget.active_modal, prompt)
+
+            # Valid deck name transitions directly into the first-card editor.
+            prompt.value = "Research"
+            send_key(prompt, Qt.Key_Return)
+            self.app.processEvents()
+            editor = widget.active_modal
+            self.assertIsInstance(editor, CardEditorOverlay)
+            editor.title_edit.setText("Paper")
+            editor.body_edit.setPlainText("Summarize key results.")
+            send_key(editor.body_edit, Qt.Key_S, "s", Qt.ControlModifier)
+            self.app.processEvents()
+
+            self.assertIsNone(widget.active_modal)
+            self.assertEqual(widget.deck.name, "Research")
+            self.assertEqual(widget.card.title, "Paper")
+            self.assertTrue((root / "decks" / "research.toml").is_file())
+            self.assertIn("Research", [d.name for d in load_app_config(cfg_file).decks])
+
+            # Ctrl+Z removes the created deck file and returns to AI.
+            send_key(widget, Qt.Key_Z, "z", Qt.ControlModifier)
+            self.assertEqual(widget.deck.name, "AI")
+            self.assertFalse((root / "decks" / "research.toml").exists())
+
     def test_opening_modals_while_active_does_not_close_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -391,3 +391,170 @@ class QuickSelector(QWidget):
                     Qt.AlignVCenter | Qt.AlignRight,
                     meta_text,
                 )
+
+
+class TextPrompt(QWidget):
+    """Minimal centered single-line text prompt matching :class:`QuickSelector`.
+
+    Attributes
+    ----------
+    theme : ThemeColors
+        Active overlay color palette.
+    placeholder : str
+        Prompt displayed while ``value`` is empty.
+    on_submit : Callable[[str], str or None]
+        Callback receiving the entered text and returning an error string if
+        invalid or ``None`` on success.
+    on_cancel : Callable[[], None]
+        Callback invoked on ``Esc`` or outside click.
+    value : str
+        Current text typed by the user.
+    error_text : str
+        Validation error displayed below the input box when submission fails.
+    """
+
+    def __init__(
+        self,
+        parent: QWidget,
+        theme,
+        placeholder: str,
+        on_submit: Callable[[str], str | None],
+        on_cancel: Callable[[], None],
+    ):
+        """Create, show, and focus a single-line prompt over ``parent``.
+
+        Parameters
+        ----------
+        parent : QWidget
+            Owning overlay widget.
+        theme : ThemeColors
+            Resolved overlay color palette.
+        placeholder : str
+            Placeholder prompt shown when the input is empty.
+        on_submit : Callable[[str], str or None]
+            Handler called on ``Enter``; returns an error message or ``None``.
+        on_cancel : Callable[[], None]
+            Handler called on ``Esc`` or outside click.
+        """
+        super().__init__(parent)
+        self.theme = theme
+        self.placeholder = placeholder
+        self.on_submit = on_submit
+        self.on_cancel = on_cancel
+        self.value = ""
+        self.error_text = ""
+
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setGeometry(parent.rect())
+        self.show()
+        self.setFocus(Qt.ShortcutFocusReason)
+
+    def input_rect(self) -> QRectF:
+        """Compute the centered input box rectangle.
+
+        Returns
+        -------
+        QRectF
+            Bounding rectangle for the single-line input field.
+        """
+        width = min(460.0, max(280.0, self.width() * 0.42))
+        left = (self.width() - width) * 0.5
+        top = (self.height() - INPUT_HEIGHT) * 0.5
+        return QRectF(left, top, width, INPUT_HEIGHT)
+
+    def keyPressEvent(self, event) -> None:
+        """Handle text input, Backspace, Enter submission, and Esc cancel.
+
+        Parameters
+        ----------
+        event : QKeyEvent
+            Qt key press event.
+
+        Returns
+        -------
+        None
+        """
+        key = event.key()
+        modifiers = event.modifiers()
+
+        if key == Qt.Key_Escape:
+            self.on_cancel()
+            return
+
+        if key == Qt.Key_Backspace:
+            if not self.value:
+                self.on_cancel()
+                return
+            self.value = self.value[:-1]
+            self.error_text = ""
+            self.update()
+            return
+
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            error = self.on_submit(self.value)
+            if error:
+                self.error_text = error
+                self.update()
+            return
+
+        blocked = Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier
+        text = event.text()
+        if not text or not text.isprintable() or (modifiers & blocked):
+            return
+
+        self.value += text
+        self.error_text = ""
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        """Dismiss the prompt when clicking outside the input box.
+
+        Parameters
+        ----------
+        event : QMouseEvent
+            Qt mouse press event.
+
+        Returns
+        -------
+        None
+        """
+        if not self.input_rect().contains(event.position()):
+            self.on_cancel()
+
+    def paintEvent(self, event) -> None:
+        """Paint the dimmed backdrop, accent-bordered input box, and optional error.
+
+        Parameters
+        ----------
+        event : QPaintEvent
+            Qt paint event.
+
+        Returns
+        -------
+        None
+        """
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 155))
+
+        rect = self.input_rect()
+        border = self.theme.error if self.error_text else self.theme.selected_border
+        painter.setPen(QPen(border, 1.5))
+        painter.setBrush(self.theme.alpha(self.theme.card, 250))
+        painter.drawRoundedRect(rect, 10, 10)
+
+        painter.setFont(QFont("Inter", 13, QFont.DemiBold))
+        display_text = self.value or self.placeholder
+        text_color = (
+            self.theme.text
+            if self.value
+            else self.theme.alpha(self.theme.body_text, 150)
+        )
+        painter.setPen(text_color)
+        painter.drawText(rect.adjusted(14, 0, -14, 0), Qt.AlignVCenter, display_text)
+
+        if self.error_text:
+            painter.setFont(QFont("Inter", 11, QFont.DemiBold))
+            painter.setPen(self.theme.error)
+            error_rect = QRectF(rect.left() + 6, rect.bottom() + 8, rect.width() - 12, 20)
+            painter.drawText(error_rect, Qt.AlignVCenter | Qt.AlignLeft, self.error_text)

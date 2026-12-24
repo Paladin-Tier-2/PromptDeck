@@ -26,6 +26,7 @@ KEYBINDING_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             ("Edit", "Ctr+E"),
             ("New", "Ctr+N"),
+            ("New deck", "Ctr+T"),
             ("From clipboard", "Ctr+⇧+N"),
             ("Archive", "Ctr+D"),
             ("Restore", "Ctr+R"),
