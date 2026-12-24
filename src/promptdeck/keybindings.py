@@ -30,6 +30,8 @@ KEYBINDING_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("Archive", "Ctr+D"),
             ("Restore", "Ctr+R"),
             ("Move", "Ctr+M"),
+            ("Swap card", "Alt+↑ ↓ ← →"),
+            ("Swap deck", "Alt+⇧+←/→"),
             ("Undo", "Ctr+Z"),
         ),
     ),
@@ -148,7 +150,9 @@ class KeybindingsOverlay(QWidget):
         margin_y = max(24.0, self.height() * 0.06)
         available_width = max(480.0, min(1240.0, self.width() - margin_x * 2.0))
         available_height = max(360.0, self.height() - margin_y * 2.0)
-        max_rows = max(len(rows) for _, rows in KEYBINDING_GROUPS)
+        top_rows = max(len(KEYBINDING_GROUPS[0][1]), len(KEYBINDING_GROUPS[1][1]))
+        bottom_rows = max(len(KEYBINDING_GROUPS[2][1]), len(KEYBINDING_GROUPS[3][1]))
+        total_rows = top_rows + bottom_rows
 
         # Pick the largest crisp font size that fits all 2x2 groups without scrolling.
         base_point_size = min(18, max(10, int(available_height / 34.0)))
@@ -159,7 +163,7 @@ class KeybindingsOverlay(QWidget):
             header_height = header_metrics.height() * 1.65
             padding_y = max(20.0, base_point_size * 1.7)
             group_gap = max(18.0, base_point_size * 1.5)
-            required_height = padding_y * 2.0 + 2.0 * (header_height + max_rows * row_height) + group_gap
+            required_height = padding_y * 2.0 + 2.0 * header_height + total_rows * row_height + group_gap
             if required_height <= available_height:
                 break
             base_point_size -= 1
@@ -177,7 +181,7 @@ class KeybindingsOverlay(QWidget):
         padding_x = max(28.0, base_point_size * 2.1)
         group_gap = max(18.0, base_point_size * 1.5)
         column_gap = max(32.0, base_point_size * 2.5)
-        height = padding_y * 2.0 + 2.0 * (header_height + max_rows * row_height) + group_gap
+        height = padding_y * 2.0 + 2.0 * header_height + total_rows * row_height + group_gap
 
         min_column_width = 0.0
         for title, rows in KEYBINDING_GROUPS:
@@ -282,14 +286,14 @@ class KeybindingsOverlay(QWidget):
         painter.drawRoundedRect(panel, 14, 14)
 
         key_color = self.theme.alpha(self.theme.body_text, 205)
-        max_rows = max(len(rows) for _, rows in KEYBINDING_GROUPS)
-        block_height = layout.header_height + max_rows * layout.row_height
+        top_rows = max(len(KEYBINDING_GROUPS[0][1]), len(KEYBINDING_GROUPS[1][1]))
+        top_block_height = layout.header_height + top_rows * layout.row_height
 
         for group_index, (title, rows) in enumerate(KEYBINDING_GROUPS):
             column = group_index % 2
             row_group = group_index // 2
             left = panel.left() + layout.padding_x + column * (layout.column_width + layout.column_gap)
-            top = panel.top() + layout.padding_y + row_group * (block_height + layout.group_gap)
+            top = panel.top() + layout.padding_y + row_group * (top_block_height + layout.group_gap)
 
             painter.setFont(layout.header_font)
             painter.setPen(self.theme.selected_border)

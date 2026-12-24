@@ -20,6 +20,8 @@ Select a card, then press `Enter` to copy its text and close the menu.
 | `Ctrl+N` | Create a card in the current deck |
 | `Ctrl+Shift+N` | Create a card populated from the clipboard |
 | `Ctrl+M` | Move the selected card to another deck |
+| `Alt+Arrows` or `Alt+H/J/K/L` | Swap the selected card with a neighbor |
+| `Alt+Shift+←/→` or `Alt+Shift+H/L` | Swap the current deck left / right |
 | `Ctrl+D` | Archive the selected card without confirmation |
 | `Ctrl+R` | Restore an archived card |
 | `Ctrl+Z` | Undo the last change |

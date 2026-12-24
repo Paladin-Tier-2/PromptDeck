@@ -549,6 +549,70 @@ class CardManagementTests(unittest.TestCase):
             self.assertIs(widget.active_modal, sel)
             self.assertEqual(sel.selected_index, 0)
 
+    def test_alt_swaps_cards_and_decks_with_undo_and_boundary_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            widget, cfg_file = self.make_overlay(root)
+            widget.show()
+            widget.has_been_active = True
+
+            # Add two more cards to AI so a 2x2 grid exists for vertical swaps too.
+            from promptdeck.storage import create_card, scan_sources
+
+            create_card(widget._ensure_sources(), 0, "Third", "3", "Three")
+            create_card(scan_sources(widget.deck_source), 0, "Fourth", "4", "Four")
+            widget._reload_sources(0, 0)
+            self.assertEqual(
+                [c.title for c in widget.deck.cards],
+                ["Tone", "Review", "Third", "Fourth"],
+            )
+
+            # Boundary Alt+Left at index 0 is a safe no-op.
+            send_key(widget, Qt.Key_Left, "", Qt.AltModifier)
+            self.assertEqual(widget.card_index, 0)
+            self.assertEqual(widget.undo_stack, [])
+
+            # Alt+Right swaps Tone with Review and follows Tone to index 1.
+            send_key(widget, Qt.Key_Right, "", Qt.AltModifier)
+            self.assertEqual(widget.card_index, 1)
+            self.assertEqual(
+                [c.title for c in widget.deck.cards],
+                ["Review", "Tone", "Third", "Fourth"],
+            )
+
+            # Alt+Down swaps across grid row (index 1 <-> index 3 in 2x2 grid).
+            send_key(widget, Qt.Key_Down, "", Qt.AltModifier)
+            self.assertEqual(widget.card_index, 3)
+            self.assertEqual(
+                [c.title for c in load_app_config(cfg_file).decks[0].cards],
+                ["Review", "Fourth", "Third", "Tone"],
+            )
+
+            # Ctrl+Z undoes the vertical card swap and restores card index 1.
+            send_key(widget, Qt.Key_Z, "z", Qt.ControlModifier)
+            self.assertEqual(widget.card_index, 1)
+            self.assertEqual(
+                [c.title for c in widget.deck.cards],
+                ["Review", "Tone", "Third", "Fourth"],
+            )
+
+            # Alt+Shift+Right swaps AI deck right with Code and follows AI to deck 1.
+            send_key(widget, Qt.Key_Right, "", Qt.AltModifier | Qt.ShiftModifier)
+            self.assertEqual(widget.deck_index, 1)
+            self.assertEqual(widget.card_index, 1)
+            self.assertEqual([d.name for d in widget.decks], ["Code", "AI"])
+            self.assertEqual([d.name for d in load_app_config(cfg_file).decks], ["Code", "AI"])
+
+            # Boundary Alt+Shift+Right on last deck is a safe no-op.
+            undo_depth = len(widget.undo_stack)
+            send_key(widget, Qt.Key_Right, "", Qt.AltModifier | Qt.ShiftModifier)
+            self.assertEqual(len(widget.undo_stack), undo_depth)
+
+            # Ctrl+Z undoes deck swap and restores AI to deck 0.
+            send_key(widget, Qt.Key_Z, "z", Qt.ControlModifier)
+            self.assertEqual(widget.deck_index, 0)
+            self.assertEqual([d.name for d in load_app_config(cfg_file).decks], ["AI", "Code"])
+
     def test_opening_modals_while_active_does_not_close_overlay(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

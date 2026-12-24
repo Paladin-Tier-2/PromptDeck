@@ -42,6 +42,8 @@ from .storage import (
     restore_archived_card,
     save_edited_card,
     scan_sources,
+    swap_cards,
+    swap_decks,
 )
 
 IS_WINDOWS = sys.platform == "win32"
@@ -719,6 +721,69 @@ class PromptDeck(QWidget):
             on_close=self._close_modal,
         )
 
+    def swap_selected_card(self, delta: int) -> None:
+        """Swap the selected card with a grid neighbor and follow it.
+
+        Parameters
+        ----------
+        delta : int
+            Signed card-index offset (``±1`` horizontally or ``±columns``
+            vertically). Out-of-bounds swaps are ignored safely.
+
+        Returns
+        -------
+        None
+        """
+        if self.embedded or self.deck_finder_open:
+            return
+
+        target_index = self.card_index + delta
+        if not (0 <= target_index < len(self.deck.cards)):
+            return
+
+        try:
+            sources = self._ensure_sources()
+            undo = swap_cards(sources, self.deck_index, self.card_index, target_index)
+            self.undo_stack.append(undo)
+            self._reload_sources(self.deck_index, target_index)
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+
+    def swap_current_deck(self, direction: int) -> None:
+        """Swap the active deck with its left or right neighbor and follow it.
+
+        Parameters
+        ----------
+        direction : int
+            ``-1`` to swap with the previous deck; ``+1`` to swap with the next
+            deck. Out-of-bounds swaps are ignored safely.
+
+        Returns
+        -------
+        None
+        """
+        if self.embedded or self.deck_finder_open:
+            return
+
+        target_index = self.deck_index + direction
+        if not (0 <= target_index < len(self.decks)):
+            return
+
+        try:
+            sources = self._ensure_sources()
+            current_card = self.card_index
+            undo = swap_decks(
+                self.deck_source,
+                sources,
+                self.deck_index,
+                target_index,
+                current_card_index=current_card,
+            )
+            self.undo_stack.append(undo)
+            self._reload_sources(target_index, current_card)
+        except Exception as exc:
+            self._notify(str(exc), error=True, timeout_ms=4500)
+
     def undo_last_action(self) -> None:
         """Undo the most recent card management action on disk and in the UI.
 
@@ -839,6 +904,27 @@ class PromptDeck(QWidget):
             return
 
         if mods & Qt.AltModifier:
+            if not self.embedded and not (mods & Qt.ControlModifier):
+                if mods & Qt.ShiftModifier:
+                    if key in (Qt.Key_Right, Qt.Key_L):
+                        self.swap_current_deck(1)
+                        return
+                    if key in (Qt.Key_Left, Qt.Key_H):
+                        self.swap_current_deck(-1)
+                        return
+                    return
+
+                if key in (Qt.Key_Right, Qt.Key_L):
+                    self.swap_selected_card(1)
+                    return
+                if key in (Qt.Key_Left, Qt.Key_H):
+                    self.swap_selected_card(-1)
+                    return
+                if key in (Qt.Key_Down, Qt.Key_J, Qt.Key_Up, Qt.Key_K):
+                    columns, _ = self.grid_dimensions(len(self.deck.cards))
+                    step = columns if key in (Qt.Key_Down, Qt.Key_J) else -columns
+                    self.swap_selected_card(step)
+                    return
             return
 
         if key == Qt.Key_Slash or event.text() == "/":
