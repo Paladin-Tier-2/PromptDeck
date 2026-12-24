@@ -1762,7 +1762,7 @@ class PromptDeck(QWidget):
             )
 
     def draw_cards(self, painter: QPainter):
-        """Draw all cards for the active deck, or an empty-deck hint.
+        """Draw all cards for the active deck.
 
         Parameters
         ----------
@@ -1770,13 +1770,6 @@ class PromptDeck(QWidget):
             Painter used to draw on the widget.
         """
         if not self.deck.cards:
-            painter.setFont(QFont("Inter", 15, QFont.Normal))
-            painter.setPen(self.theme.alpha(self.theme.text, 165))
-            painter.drawText(
-                self.rect(),
-                Qt.AlignCenter,
-                "Empty deck  ·  Ctr+N to add a card",
-            )
             return
 
         for index, card_rect in enumerate(self._card_slot_rects()):
