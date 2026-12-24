@@ -721,18 +721,18 @@ class PromptDeck(QWidget):
             self._close_modal()
             try:
                 sources = self._ensure_sources()
-                undo, r_deck, r_card = restore_archived_card(
+                result = restore_archived_card(
                     self.config_path,
                     sources,
                     entry,
                     self.deck_index,
                     self.card_index,
                 )
-                self.undo_stack.append(undo)
+                self.undo_stack.append(result.undo)
                 self._reload_sources()
-                if r_deck >= 0:
-                    self.deck_index = r_deck
-                    self.card_index = r_card
+                if result.deck_index is not None:
+                    self.deck_index = result.deck_index
+                    self.card_index = result.card_index
                 else:
                     match = next(
                         (

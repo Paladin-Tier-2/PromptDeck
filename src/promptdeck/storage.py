@@ -1,4 +1,17 @@
-"""Source-aware, non-destructive TOML editing, archiving, and undo via tomlkit."""
+"""Source-aware, non-destructive TOML editing, archiving, and undo.
+
+PromptDeck keeps user TOML files as the single source of truth. Every mutation
+follows the same safety contract:
+
+1. ``tomlkit`` is imported lazily inside write functions so normal overlay
+   startup pays zero parser overhead.
+2. Loaded files are SHA-256 snapshotted and re-checked immediately before
+   writing so external edits are never overwritten silently.
+3. All file updates are atomic (temp file + ``fsync`` + ``os.replace``) with
+   automatic multi-file rollback on failure.
+4. Every operation returns an :class:`UndoEntry` capable of reversing both
+   on-disk TOML edits and overlay selection state.
+"""
 
 import glob
 import hashlib
@@ -7,6 +20,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 from uuid import uuid4
 
 try:
@@ -27,7 +41,17 @@ class ExternalModificationError(StorageError):
 
 @dataclass(frozen=True)
 class FileSnapshot:
-    """Captured raw bytes and digest for one TOML file."""
+    """Captured raw bytes and digest for one TOML source file.
+
+    Attributes
+    ----------
+    path : Path
+        Resolved absolute path of the file.
+    content : bytes
+        Exact raw bytes read when the deck tree was scanned.
+    sha256 : str
+        Hex-encoded SHA-256 digest of ``content``.
+    """
 
     path: Path
     content: bytes
@@ -36,7 +60,17 @@ class FileSnapshot:
 
 @dataclass(frozen=True)
 class DeckLocation:
-    """Origin of one deck inside its defining TOML file."""
+    """Origin of one deck inside its defining TOML file.
+
+    Attributes
+    ----------
+    file_path : Path
+        Resolved TOML file containing the deck.
+    deck_index : int
+        Zero-based index inside that file's ``decks`` array.
+    deck_name : str
+        Human-readable deck name parsed from TOML.
+    """
 
     file_path: Path
     deck_index: int
@@ -45,7 +79,19 @@ class DeckLocation:
 
 @dataclass(frozen=True)
 class CardLocation:
-    """Origin of one card inside its defining TOML file."""
+    """Origin of one card inside its defining TOML file.
+
+    Attributes
+    ----------
+    file_path : Path
+        Resolved TOML file containing the card.
+    deck_index : int
+        Zero-based index of the owning deck inside ``file_path``.
+    card_index : int
+        Zero-based index of the card inside that deck's ``cards`` array.
+    deck_name : str
+        Name of the owning deck.
+    """
 
     file_path: Path
     deck_index: int
@@ -55,7 +101,19 @@ class CardLocation:
 
 @dataclass(frozen=True)
 class LoadedSources:
-    """Loaded decks alongside source file mappings and snapshots."""
+    """Loaded decks alongside source file mappings and snapshots.
+
+    Attributes
+    ----------
+    decks : list[Deck]
+        Flat ordered list of decks matching :func:`promptdeck.config.load_decks`.
+    deck_locations : list[DeckLocation]
+        Source location for each deck in ``decks``.
+    card_locations : list[list[CardLocation]]
+        Source location for each card, indexed as ``[deck_index][card_index]``.
+    snapshots : dict[Path, FileSnapshot]
+        Raw bytes and SHA-256 digest captured for every visited TOML file.
+    """
 
     decks: list[Deck]
     deck_locations: list[DeckLocation]
@@ -65,7 +123,23 @@ class LoadedSources:
 
 @dataclass(frozen=True)
 class UndoEntry:
-    """Reversible multi-file TOML mutation and overlay selection state."""
+    """Reversible multi-file TOML mutation and overlay selection state.
+
+    Attributes
+    ----------
+    label : str
+        Short description shown in status notifications after undoing.
+    before_files : dict[Path, bytes or None]
+        Exact file bytes before the mutation (``None`` means the file did not
+        exist and should be deleted on undo).
+    after_hashes : dict[Path, str or None]
+        Expected SHA-256 digests after the mutation used to detect external
+        edits before applying undo.
+    deck_index : int
+        Overlay deck index to restore on undo.
+    card_index : int
+        Overlay card index to restore on undo.
+    """
 
     label: str
     before_files: dict[Path, bytes | None]
@@ -76,7 +150,34 @@ class UndoEntry:
 
 @dataclass(frozen=True)
 class ArchivedCard:
-    """Archived card metadata plus serialized TOML for lossless restoration."""
+    """Archived card metadata plus serialized TOML for lossless restoration.
+
+    Attributes
+    ----------
+    id : str
+        Unique 12-character hex identifier for this archive entry.
+    deck_name : str
+        Original deck name.
+    deck_file : Path
+        Original TOML file path from which the card was archived.
+    deck_index_in_file : int
+        Original zero-based deck position inside ``deck_file``.
+    deck_raw : str or None
+        Serialized single-deck TOML preserved when archiving removed the
+        deck's last card, or ``None`` if the deck remained on disk.
+    card_index : int
+        Original zero-based card position inside the deck.
+    card_raw : str
+        Serialized single-card TOML preserving comments and custom fields.
+    title : str
+        Card title displayed in the restore selector.
+    key : str
+        Optional single-character card shortcut.
+    body : str
+        Card prompt text without trailing newline.
+    archived_at : str
+        UTC ISO-8601 timestamp recorded when the card was archived.
+    """
 
     id: str
     deck_name: str
@@ -91,56 +192,177 @@ class ArchivedCard:
     archived_at: str
 
 
+class RestoreResult(NamedTuple):
+    """Outcome returned by :func:`restore_archived_card`.
+
+    Attributes
+    ----------
+    undo : UndoEntry
+        Undo record reversing the restore and re-adding the archive entry.
+    deck_index : int or None
+        Existing global deck index when restored into a live deck, or ``None``
+        when the owning deck had to be recreated in its original file.
+    card_index : int
+        Zero-based card index inside the target deck.
+    """
+
+    undo: UndoEntry
+    deck_index: int | None
+    card_index: int
+
+
 def _sha256(data: bytes) -> str:
+    """Compute a lowercase hex SHA-256 digest for ``data``.
+
+    Parameters
+    ----------
+    data : bytes
+        Raw byte sequence to hash.
+
+    Returns
+    -------
+    str
+        64-character hex SHA-256 digest.
+    """
     return hashlib.sha256(data).hexdigest()
 
 
 def _snapshot_file(path: Path) -> FileSnapshot:
+    """Read a file from disk and capture its bytes and SHA-256 digest.
+
+    Parameters
+    ----------
+    path : Path
+        Path to an existing TOML file.
+
+    Returns
+    -------
+    FileSnapshot
+        Resolved path, raw bytes, and SHA-256 digest.
+    """
     resolved = path.resolve()
-    data = resolved.read_bytes()
-    return FileSnapshot(path=resolved, content=data, sha256=_sha256(data))
+    content = resolved.read_bytes()
+
+    return FileSnapshot(path=resolved, content=content, sha256=_sha256(content))
 
 
 def _read_optional_file(path: Path) -> bytes | None:
+    """Read ``path`` if it exists, otherwise return ``None``.
+
+    Parameters
+    ----------
+    path : Path
+        File path to inspect.
+
+    Returns
+    -------
+    bytes or None
+        File bytes when ``path`` exists, otherwise ``None``.
+    """
     return path.read_bytes() if path.exists() else None
 
 
 def _digest_optional(data: bytes | None) -> str | None:
+    """Return the SHA-256 digest of ``data`` or ``None`` when absent.
+
+    Parameters
+    ----------
+    data : bytes or None
+        Raw file bytes, or ``None`` for a non-existent file.
+
+    Returns
+    -------
+    str or None
+        Hex digest for ``bytes``, or ``None``.
+    """
     return _sha256(data) if data is not None else None
 
 
 def _verify_file_bytes(path: Path, expected: bytes | None) -> None:
-    if _digest_optional(_read_optional_file(path)) != _digest_optional(expected):
+    """Ensure ``path`` on disk still matches ``expected`` bytes.
+
+    Parameters
+    ----------
+    path : Path
+        File path to check on disk.
+    expected : bytes or None
+        Bytes expected on disk (``None`` means the file must not exist).
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ExternalModificationError
+        If the current on-disk state differs from ``expected``.
+    """
+    actual_digest = _digest_optional(_read_optional_file(path))
+    expected_digest = _digest_optional(expected)
+    if actual_digest != expected_digest:
         raise ExternalModificationError(f"External modification detected in {path.name}")
 
 
 def _verify_snapshot(snapshot: FileSnapshot) -> None:
+    """Ensure a previously snapshotted TOML file has not changed externally.
+
+    Parameters
+    ----------
+    snapshot : FileSnapshot
+        Snapshot captured when sources were scanned.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ExternalModificationError
+        If the file was deleted or modified after ``snapshot`` was taken.
+    """
     if not snapshot.path.is_file():
         raise ExternalModificationError(f"File removed externally: {snapshot.path.name}")
+
     if _sha256(snapshot.path.read_bytes()) != snapshot.sha256:
-        raise ExternalModificationError(f"External modification detected in {snapshot.path.name}")
+        raise ExternalModificationError(
+            f"External modification detected in {snapshot.path.name}"
+        )
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically replace ``path`` with ``data`` while preserving file mode.
+
+    Parameters
+    ----------
+    path : Path
+        Destination file path.
+    data : bytes
+        Complete byte payload to write durably.
+
+    Returns
+    -------
+    None
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = path.stat().st_mode if path.exists() else None
-    fd, tmp_name = tempfile.mkstemp(
+    existing_mode = path.stat().st_mode if path.exists() else None
+    descriptor, temp_name = tempfile.mkstemp(
         dir=path.parent,
         prefix=f".{path.name}.",
         suffix=".tmp",
     )
-    tmp_path = Path(tmp_name)
+    temp_path = Path(temp_name)
+
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
+        if existing_mode is not None:
+            os.chmod(temp_path, existing_mode)
+        os.replace(temp_path, path)
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        if temp_path.exists():
+            temp_path.unlink()
         raise
 
 
@@ -148,7 +370,20 @@ def _write_with_rollback(
     targets: dict[Path, bytes | None],
     rollback: dict[Path, bytes | None],
 ) -> None:
-    written: list[Path] = []
+    """Write or delete multiple files, restoring ``rollback`` if any write fails.
+
+    Parameters
+    ----------
+    targets : dict[Path, bytes or None]
+        Desired new bytes for each path (``None`` deletes the file).
+    rollback : dict[Path, bytes or None]
+        Prior bytes for each path restored in reverse order on error.
+
+    Returns
+    -------
+    None
+    """
+    written_paths: list[Path] = []
     try:
         for path, payload in targets.items():
             if payload is None:
@@ -156,15 +391,15 @@ def _write_with_rollback(
                     path.unlink()
             else:
                 _atomic_write_bytes(path, payload)
-            written.append(path)
+            written_paths.append(path)
     except Exception:
-        for path in reversed(written):
-            prev = rollback[path]
-            if prev is None:
+        for path in reversed(written_paths):
+            previous_payload = rollback[path]
+            if previous_payload is None:
                 if path.exists():
                     path.unlink()
             else:
-                _atomic_write_bytes(path, prev)
+                _atomic_write_bytes(path, previous_payload)
         raise
 
 
@@ -175,11 +410,39 @@ def _commit_writes(
     card_index: int,
     label: str,
 ) -> UndoEntry:
+    """Verify untouched snapshots, write changes atomically, and return undo data.
+
+    Parameters
+    ----------
+    expected_bytes : dict[Path, bytes or None]
+        Expected current file bytes for every target path.
+    new_contents : dict[Path, bytes or None]
+        Replacement file bytes for every target path.
+    deck_index : int
+        Overlay deck index to restore on undo.
+    card_index : int
+        Overlay card index to restore on undo.
+    label : str
+        Human-readable label describing the operation.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record reversing the committed disk writes and overlay focus.
+
+    Raises
+    ------
+    ExternalModificationError
+        If any target file changed externally before writing.
+    """
     for path, expected in expected_bytes.items():
         _verify_file_bytes(path, expected)
 
     _write_with_rollback(new_contents, expected_bytes)
-    after_hashes = {path: _digest_optional(payload) for path, payload in new_contents.items()}
+    after_hashes = {
+        path: _digest_optional(payload) for path, payload in new_contents.items()
+    }
+
     return UndoEntry(
         label=label,
         before_files=dict(expected_bytes),
@@ -190,124 +453,342 @@ def _commit_writes(
 
 
 def _validate_card_inputs(title: str, body: str) -> tuple[str, str]:
+    """Normalize and validate user-entered card title and body text.
+
+    Parameters
+    ----------
+    title : str
+        Raw title from the card editor.
+    body : str
+        Raw Markdown body from the card editor.
+
+    Returns
+    -------
+    tuple[str, str]
+        Trimmed title and newline-normalized body text.
+
+    Raises
+    ------
+    StorageError
+        If either ``title`` or ``body`` is empty after trimming.
+    """
     clean_title = title.strip()
     clean_body = body.replace("\r\n", "\n").replace("\r", "\n").strip()
+
     if not clean_title:
         raise StorageError("Title cannot be empty")
     if not clean_body:
         raise StorageError("Body cannot be empty")
+
     return clean_title, clean_body
 
 
-def _encode_doc(doc, path: Path, newline: str = "\n") -> bytes:
+def _detect_newline(text: str) -> str:
+    """Infer whether a TOML file predominantly uses CRLF or LF line endings.
+
+    Parameters
+    ----------
+    text : str
+        Decoded TOML file contents.
+
+    Returns
+    -------
+    str
+        ``"\\r\\n"`` when CRLF dominates; otherwise ``"\\n"``.
+    """
+    crlf_count = text.count("\r\n")
+    lf_only_count = text.count("\n") - crlf_count
+
+    return "\r\n" if crlf_count > lf_only_count else "\n"
+
+
+def _encode_document(document, path: Path, newline: str = "\n") -> bytes:
+    """Serialize a ``tomlkit`` document, normalize line endings, and verify TOML.
+
+    Parameters
+    ----------
+    document : tomlkit.TOMLDocument
+        Mutated TOML document to serialize.
+    path : Path
+        Target file path used in error reporting.
+    newline : str, optional
+        Line ending sequence to preserve (``"\\n"`` or ``"\\r\\n"``).
+
+    Returns
+    -------
+    bytes
+        UTF-8 encoded TOML bytes verified with ``tomllib.loads()``.
+
+    Raises
+    ------
+    StorageError
+        If the serialized output fails strict TOML parsing.
+    """
     import tomlkit
 
-    rendered = tomlkit.dumps(doc)
+    rendered = tomlkit.dumps(document)
+    # Normalize mixed newlines introduced by tomlkit multiline strings on CRLF files.
     if newline == "\r\n":
         rendered = rendered.replace("\r\n", "\n").replace("\n", "\r\n")
+
     try:
         tomllib.loads(rendered)
     except tomllib.TOMLDecodeError as exc:
         raise StorageError(f"Generated invalid TOML for {path.name}: {exc}") from exc
+
     return rendered.encode("utf-8")
 
 
 def _body_item(value: str, newline: str):
+    """Build the cleanest ``tomlkit`` string item for a card prompt body.
+
+    Single-line strings without quotes or backslashes stay compact basic
+    strings. Multi-line prompts prefer literal triple-quoted strings (``'''``)
+    when valid so backslashes and LaTeX stay unescaped, falling back to
+    multiline basic strings (``\"\"\"``) otherwise.
+
+    Parameters
+    ----------
+    value : str
+        Card body text.
+    newline : str
+        Target line ending sequence (``"\\n"`` or ``"\\r\\n"``).
+
+    Returns
+    -------
+    tomlkit.items.String
+        Formatted TOML string item.
+    """
     import tomlkit
 
     normalized = value.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if "\n" not in normalized and '"' not in normalized and "\\" not in normalized:
+    is_simple_single_line = (
+        "\n" not in normalized and '"' not in normalized and "\\" not in normalized
+    )
+    if is_simple_single_line:
         return tomlkit.string(normalized)
 
-    body_nl = normalized.replace("\n", newline)
-    has_bad_control = any(ord(ch) < 0x20 and ch not in ("\n", "\r", "\t") for ch in body_nl)
-    if not has_bad_control and "\x7f" not in body_nl and "'''" not in body_nl and not body_nl.endswith("'"):
-        return tomlkit.string(f"{newline}{body_nl}{newline}", literal=True, multiline=True)
-    return tomlkit.string(f"{newline}{body_nl}{newline}", multiline=True)
+    body_text = normalized.replace("\n", newline)
+    has_control_chars = any(
+        ord(char) < 0x20 and char not in ("\n", "\r", "\t") for char in body_text
+    )
+    can_use_literal = (
+        not has_control_chars
+        and "\x7f" not in body_text
+        and "'''" not in body_text
+        and not body_text.endswith("'")
+    )
+    if can_use_literal:
+        return tomlkit.string(
+            f"{newline}{body_text}{newline}",
+            literal=True,
+            multiline=True,
+        )
+
+    return tomlkit.string(f"{newline}{body_text}{newline}", multiline=True)
 
 
-def _newline_for(text: str) -> str:
-    return "\r\n" if text.count("\r\n") > text.count("\n") - text.count("\r\n") else "\n"
+def _adapt_card_container(card_item, target_cards):
+    """Convert a card table into the container style used by ``target_cards``.
 
+    Parameters
+    ----------
+    card_item : Mapping
+        Card fields extracted from a ``tomlkit`` document.
+    target_cards : tomlkit.items.Array or tomlkit.items.AoT
+        Destination ``cards`` collection indicating inline-table vs array-of-tables.
 
-def _as_card_container(item, target_cards):
+    Returns
+    -------
+    tomlkit.items.InlineTable or tomlkit.items.Table
+        Container matching ``target_cards`` with all fields preserved.
+    """
     import tomlkit
     from tomlkit.items import Array
 
     container = tomlkit.inline_table() if isinstance(target_cards, Array) else tomlkit.table()
-    for field, value in item.items():
+    for field, value in card_item.items():
         container[field] = value
+
     return container
 
 
 def _build_card_item(target_cards, title: str, key: str, body: str, newline: str):
+    """Construct a new ``tomlkit`` card item matching the target deck's layout.
+
+    Parameters
+    ----------
+    target_cards : tomlkit.items.Array or tomlkit.items.AoT
+        Destination ``cards`` container inside the deck.
+    title : str
+        Validated card title.
+    key : str
+        Optional single-character shortcut key.
+    body : str
+        Validated card Markdown body.
+    newline : str
+        Line ending sequence used by the destination file.
+
+    Returns
+    -------
+    tomlkit.items.InlineTable or tomlkit.items.Table
+        Ready-to-insert card table.
+    """
     import tomlkit
     from tomlkit.items import Array
 
     item = tomlkit.inline_table() if isinstance(target_cards, Array) else tomlkit.table()
     item["title"] = title
+
     clean_key = key.strip()
     if clean_key:
         item["key"] = clean_key
+
     item["body"] = _body_item(body, newline)
     return item
 
 
-def _remove_card(doc, deck_index: int, card_index: int, remove_empty_deck: bool) -> tuple[object, object | None]:
+def _remove_card_from_document(
+    document,
+    deck_index: int,
+    card_index: int,
+    remove_empty_deck: bool,
+) -> tuple[object, object | None]:
+    """Remove one card from ``document`` and return detached card/deck snapshots.
+
+    Parameters
+    ----------
+    document : tomlkit.TOMLDocument
+        Parsed source document mutated in place.
+    deck_index : int
+        Zero-based deck index inside ``document["decks"]``.
+    card_index : int
+        Zero-based card index inside that deck's ``cards``.
+    remove_empty_deck : bool
+        Whether removing the deck's final card is permitted (which also removes
+        the empty deck so ``config.py`` continues to parse cleanly).
+
+    Returns
+    -------
+    tuple[object, object or None]
+        Detached snapshot of the removed card, and a detached snapshot of the
+        removed deck when the deck became empty (otherwise ``None``).
+
+    Raises
+    ------
+    StorageError
+        If removing the card would leave zero decks across the entire config.
+    """
     import tomlkit
 
-    decks = doc["decks"]
+    decks = document["decks"]
     deck = decks[deck_index]
     cards = deck["cards"]
     removed_card = cards[card_index]
-    snapshot_card = tomlkit.parse(tomlkit.dumps({"cards": [removed_card]}))["cards"][0]
+    card_snapshot = tomlkit.parse(tomlkit.dumps({"cards": [removed_card]}))["cards"][0]
 
     if len(cards) == 1:
         if not remove_empty_deck:
             raise StorageError("Cannot remove the last card in the only deck")
-        snapshot_deck = tomlkit.parse(tomlkit.dumps({"decks": [deck]}))["decks"][0]
+
+        deck_snapshot = tomlkit.parse(tomlkit.dumps({"decks": [deck]}))["decks"][0]
+        # Deleting the last AoT entry via del decks[0] leaves `decks = []`; delete the key instead.
         if len(decks) == 1:
-            del doc["decks"]
+            del document["decks"]
         else:
             del decks[deck_index]
-        return snapshot_card, snapshot_deck
+        return card_snapshot, deck_snapshot
 
     del cards[card_index]
-    return snapshot_card, None
+    return card_snapshot, None
 
 
-def _insert_card(deck, card_item, card_index: int | None) -> None:
+def _insert_card_into_deck(deck, card_item, card_index: int | None) -> None:
+    """Insert ``card_item`` into ``deck["cards"]`` at ``card_index`` or the end.
+
+    Parameters
+    ----------
+    deck : tomlkit.items.Table or tomlkit.items.InlineTable
+        Target deck table mutated in place.
+    card_item : Mapping
+        Card table to adapt and insert.
+    card_index : int or None
+        Target zero-based index, or ``None`` to append at the end.
+
+    Returns
+    -------
+    None
+    """
     cards = deck["cards"]
-    adapted = _as_card_container(card_item, cards)
+    adapted_card = _adapt_card_container(card_item, cards)
     if card_index is None or card_index >= len(cards):
-        cards.append(adapted)
+        cards.append(adapted_card)
     else:
-        cards.insert(max(0, card_index), adapted)
+        cards.insert(max(0, card_index), adapted_card)
 
 
-def _insert_deck(doc, deck_item, deck_index: int) -> None:
+def _insert_deck_into_document(document, deck_item, deck_index: int) -> None:
+    """Insert a recreated deck table into ``document["decks"]``.
+
+    Parameters
+    ----------
+    document : tomlkit.TOMLDocument
+        Target TOML document mutated in place.
+    deck_item : Mapping
+        Serialized deck table to reinsert.
+    deck_index : int
+        Preferred zero-based deck position inside the file.
+
+    Returns
+    -------
+    None
+    """
     import tomlkit
     from tomlkit.items import Array
 
-    if "decks" not in doc or (isinstance(doc["decks"], Array) and len(doc["decks"]) == 0):
-        doc["decks"] = tomlkit.aot()
+    missing_decks = "decks" not in document or (
+        isinstance(document["decks"], Array) and len(document["decks"]) == 0
+    )
+    if missing_decks:
+        document["decks"] = tomlkit.aot()
 
-    decks = doc["decks"]
+    decks = document["decks"]
     if isinstance(decks, Array):
-        item = tomlkit.inline_table()
+        adapted_deck = tomlkit.inline_table()
         for field, value in deck_item.items():
-            item[field] = value
+            adapted_deck[field] = value
     else:
-        item = deck_item
+        adapted_deck = deck_item
 
     if deck_index < len(decks):
-        decks.insert(max(0, deck_index), item)
+        decks.insert(max(0, deck_index), adapted_deck)
     else:
-        decks.append(item)
+        decks.append(adapted_deck)
 
 
 def scan_sources(deck_source: Path) -> LoadedSources:
-    """Load decks along with source file locations and content snapshots."""
+    """Load decks along with source file locations and content snapshots.
+
+    Follows the exact same recursive ``include`` traversal and filename sort
+    order as :func:`promptdeck.config.load_decks` so deck and card indices
+    align one-to-one.
+
+    Parameters
+    ----------
+    deck_source : Path
+        Root deck TOML file containing ``decks`` or ``include`` patterns.
+
+    Returns
+    -------
+    LoadedSources
+        Loaded decks, source file coordinates, and SHA-256 file snapshots.
+
+    Raises
+    ------
+    DeckConfigError
+        If ``deck_source`` does not exist, contains invalid TOML, or yields no
+        decks.
+    """
     source = deck_source.expanduser().resolve()
     if not source.is_file():
         raise DeckConfigError(f"Configuration not found: {source}")
@@ -355,16 +836,46 @@ def scan_sources(deck_source: Path) -> LoadedSources:
 
 
 def archive_path_for(config_file: Path) -> Path:
-    """Return the sibling archive TOML path for a configuration file."""
+    """Return the sibling ``archive.toml`` path for a configuration file.
+
+    Parameters
+    ----------
+    config_file : Path
+        Path to ``config.toml`` or a direct deck TOML file.
+
+    Returns
+    -------
+    Path
+        Resolved path to ``archive.toml`` in the same directory.
+    """
     return config_file.expanduser().resolve().parent / "archive.toml"
 
 
 def _read_archive_raw(archive_file: Path) -> tuple[bytes | None, list[ArchivedCard]]:
-    raw = _read_optional_file(archive_file)
-    if raw is None or not raw.strip():
-        return raw, []
+    """Read raw bytes and parsed entries from ``archive.toml``.
+
+    Parameters
+    ----------
+    archive_file : Path
+        Archive TOML path (may not exist yet).
+
+    Returns
+    -------
+    tuple[bytes or None, list[ArchivedCard]]
+        Raw file bytes (or ``None`` if absent) and parsed archive entries in
+        oldest-first storage order.
+
+    Raises
+    ------
+    StorageError
+        If an existing archive file cannot be decoded or parsed as TOML.
+    """
+    raw_bytes = _read_optional_file(archive_file)
+    if raw_bytes is None or not raw_bytes.strip():
+        return raw_bytes, []
+
     try:
-        parsed = tomllib.loads(raw.decode("utf-8"))
+        parsed = tomllib.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise StorageError(f"Could not read archive {archive_file.name}: {exc}") from exc
 
@@ -387,41 +898,71 @@ def _read_archive_raw(archive_file: Path) -> tuple[bytes | None, list[ArchivedCa
                 archived_at=str(item.get("archived_at", "")),
             )
         )
-    return raw, entries
+
+    return raw_bytes, entries
 
 
 def _serialize_archive(entries: list[ArchivedCard]) -> bytes | None:
+    """Serialize archive entries to UTF-8 TOML bytes, or ``None`` when empty.
+
+    Parameters
+    ----------
+    entries : list[ArchivedCard]
+        Archive entries to persist.
+
+    Returns
+    -------
+    bytes or None
+        Encoded TOML bytes when non-empty, or ``None`` so empty archive files
+        are deleted cleanly.
+    """
     if not entries:
         return None
+
     import tomlkit
 
-    doc = tomlkit.document()
-    items = tomlkit.aot()
+    document = tomlkit.document()
+    archived_items = tomlkit.aot()
+
     for entry in entries:
-        tbl = tomlkit.table()
-        tbl["id"] = entry.id
-        tbl["deck_name"] = entry.deck_name
-        tbl["deck_file"] = str(entry.deck_file)
-        tbl["deck_index_in_file"] = entry.deck_index_in_file
-        tbl["card_index"] = entry.card_index
-        tbl["archived_at"] = entry.archived_at
-        tbl["title"] = entry.title
+        table = tomlkit.table()
+        table["id"] = entry.id
+        table["deck_name"] = entry.deck_name
+        table["deck_file"] = str(entry.deck_file)
+        table["deck_index_in_file"] = entry.deck_index_in_file
+        table["card_index"] = entry.card_index
+        table["archived_at"] = entry.archived_at
+        table["title"] = entry.title
         if entry.key:
-            tbl["key"] = entry.key
-        tbl["body"] = _body_item(entry.body, "\n")
-        tbl["card_raw"] = _body_item(entry.card_raw, "\n")
+            table["key"] = entry.key
+        table["body"] = _body_item(entry.body, "\n")
+        table["card_raw"] = _body_item(entry.card_raw, "\n")
         if entry.deck_raw is not None:
-            tbl["deck_raw"] = _body_item(entry.deck_raw, "\n")
-        items.append(tbl)
-    doc["archived"] = items
-    payload = tomlkit.dumps(doc)
+            table["deck_raw"] = _body_item(entry.deck_raw, "\n")
+        archived_items.append(table)
+
+    document["archived"] = archived_items
+    payload = tomlkit.dumps(document)
     tomllib.loads(payload)
+
     return payload.encode("utf-8")
 
 
 def load_archived_cards(config_file: Path) -> list[ArchivedCard]:
-    """Return archived cards newest-first for the given configuration file."""
+    """Return archived cards newest-first for the given configuration file.
+
+    Parameters
+    ----------
+    config_file : Path
+        Path to ``config.toml`` or a direct deck TOML file.
+
+    Returns
+    -------
+    list[ArchivedCard]
+        Archived cards ordered from most recently archived to oldest.
+    """
     _, entries = _read_archive_raw(archive_path_for(config_file))
+
     return list(reversed(entries))
 
 
@@ -433,7 +974,35 @@ def save_edited_card(
     key: str,
     body: str,
 ) -> UndoEntry:
-    """Update one card in its source TOML file without disturbing surroundings."""
+    """Update one card in its source TOML file without disturbing surroundings.
+
+    Parameters
+    ----------
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    deck_index : int
+        Global zero-based index of the card's deck.
+    card_index : int
+        Zero-based index of the card inside its deck.
+    title : str
+        New card title.
+    key : str
+        New single-character shortcut key, or empty string to remove ``key``.
+    body : str
+        New Markdown prompt body.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record reversing the edit.
+
+    Raises
+    ------
+    StorageError
+        If ``title`` or ``body`` is empty or TOML serialization fails.
+    ExternalModificationError
+        If the source TOML file changed on disk since ``sources`` was loaded.
+    """
     import tomlkit
 
     clean_title, clean_body = _validate_card_inputs(title, body)
@@ -441,21 +1010,23 @@ def save_edited_card(
     snapshot = sources.snapshots[location.file_path]
     _verify_snapshot(snapshot)
 
-    text = snapshot.content.decode("utf-8")
-    newline = _newline_for(text)
-    doc = tomlkit.parse(text)
-    card = doc["decks"][location.deck_index]["cards"][location.card_index]
-    card["title"] = clean_title
+    raw_text = snapshot.content.decode("utf-8")
+    newline = _detect_newline(raw_text)
+    document = tomlkit.parse(raw_text)
+    card_table = document["decks"][location.deck_index]["cards"][location.card_index]
+
+    card_table["title"] = clean_title
     clean_key = key.strip()
     if clean_key:
-        card["key"] = clean_key
-    elif "key" in card:
-        del card["key"]
-    card["body"] = _body_item(clean_body, newline)
+        card_table["key"] = clean_key
+    elif "key" in card_table:
+        del card_table["key"]
+    card_table["body"] = _body_item(clean_body, newline)
 
+    updated_bytes = _encode_document(document, location.file_path, newline)
     return _commit_writes(
         expected_bytes={location.file_path: snapshot.content},
-        new_contents={location.file_path: _encode_doc(doc, location.file_path, newline)},
+        new_contents={location.file_path: updated_bytes},
         deck_index=deck_index,
         card_index=card_index,
         label=f"edit '{clean_title}'",
@@ -469,23 +1040,50 @@ def create_card(
     key: str,
     body: str,
 ) -> UndoEntry:
-    """Append a new card to the target deck in its source TOML file."""
+    """Append a new card to the target deck in its source TOML file.
+
+    Parameters
+    ----------
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    deck_index : int
+        Global zero-based index of the destination deck.
+    title : str
+        New card title.
+    key : str
+        Optional single-character shortcut key.
+    body : str
+        New Markdown prompt body.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record removing the newly created card.
+
+    Raises
+    ------
+    StorageError
+        If ``title`` or ``body`` is empty or TOML serialization fails.
+    ExternalModificationError
+        If the target TOML file changed on disk since ``sources`` was loaded.
+    """
     import tomlkit
 
     clean_title, clean_body = _validate_card_inputs(title, body)
-    deck_loc = sources.deck_locations[deck_index]
-    snapshot = sources.snapshots[deck_loc.file_path]
+    deck_location = sources.deck_locations[deck_index]
+    snapshot = sources.snapshots[deck_location.file_path]
     _verify_snapshot(snapshot)
 
-    text = snapshot.content.decode("utf-8")
-    newline = _newline_for(text)
-    doc = tomlkit.parse(text)
-    cards = doc["decks"][deck_loc.deck_index]["cards"]
+    raw_text = snapshot.content.decode("utf-8")
+    newline = _detect_newline(raw_text)
+    document = tomlkit.parse(raw_text)
+    cards = document["decks"][deck_location.deck_index]["cards"]
     cards.append(_build_card_item(cards, clean_title, key, clean_body, newline))
 
+    updated_bytes = _encode_document(document, deck_location.file_path, newline)
     return _commit_writes(
-        expected_bytes={deck_loc.file_path: snapshot.content},
-        new_contents={deck_loc.file_path: _encode_doc(doc, deck_loc.file_path, newline)},
+        expected_bytes={deck_location.file_path: snapshot.content},
+        new_contents={deck_location.file_path: updated_bytes},
         deck_index=deck_index,
         card_index=len(sources.decks[deck_index].cards) - 1,
         label=f"create '{clean_title}'",
@@ -498,55 +1096,115 @@ def move_card(
     card_index: int,
     target_deck_index: int,
 ) -> UndoEntry:
-    """Move one card from its source deck to another deck atomically."""
+    """Move one card from its source deck to another deck atomically.
+
+    Handles both intra-file and cross-file moves. If moving removes the last
+    card in the source deck, the empty deck is removed cleanly so config
+    validation still succeeds.
+
+    Parameters
+    ----------
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    deck_index : int
+        Global zero-based index of the source deck.
+    card_index : int
+        Zero-based index of the card to move.
+    target_deck_index : int
+        Global zero-based index of the destination deck.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record restoring both source and destination files.
+
+    Raises
+    ------
+    StorageError
+        If ``deck_index == target_deck_index`` or serialization fails.
+    ExternalModificationError
+        If either involved file changed on disk since ``sources`` was loaded.
+    """
     import tomlkit
 
     if deck_index == target_deck_index:
         raise StorageError("Card is already in that deck")
 
-    src_loc = sources.card_locations[deck_index][card_index]
-    dst_loc = sources.deck_locations[target_deck_index]
-    src_snap = sources.snapshots[src_loc.file_path]
-    dst_snap = sources.snapshots[dst_loc.file_path]
-    _verify_snapshot(src_snap)
-    if dst_loc.file_path != src_loc.file_path:
-        _verify_snapshot(dst_snap)
+    source_location = sources.card_locations[deck_index][card_index]
+    destination_location = sources.deck_locations[target_deck_index]
+    source_snapshot = sources.snapshots[source_location.file_path]
+    destination_snapshot = sources.snapshots[destination_location.file_path]
+
+    _verify_snapshot(source_snapshot)
+    if destination_location.file_path != source_location.file_path:
+        _verify_snapshot(destination_snapshot)
 
     card = sources.decks[deck_index].cards[card_index]
     remove_empty = len(sources.decks) > 1
 
-    if src_loc.file_path == dst_loc.file_path:
-        raw_text = src_snap.content.decode("utf-8")
-        newline = _newline_for(raw_text)
-        doc = tomlkit.parse(raw_text)
-        moved_item, _ = _remove_card(doc, src_loc.deck_index, src_loc.card_index, remove_empty)
-        adjusted_dst = dst_loc.deck_index
-        if len(sources.decks[deck_index].cards) == 1 and dst_loc.deck_index > src_loc.deck_index:
-            adjusted_dst -= 1
-        _insert_card(doc["decks"][adjusted_dst], moved_item, None)
+    if source_location.file_path == destination_location.file_path:
+        raw_text = source_snapshot.content.decode("utf-8")
+        newline = _detect_newline(raw_text)
+        document = tomlkit.parse(raw_text)
+        moved_item, _ = _remove_card_from_document(
+            document,
+            source_location.deck_index,
+            source_location.card_index,
+            remove_empty,
+        )
+
+        # Shift the destination index down when removing an earlier empty deck in the same file.
+        adjusted_destination = destination_location.deck_index
+        removed_source_deck = len(sources.decks[deck_index].cards) == 1
+        if removed_source_deck and destination_location.deck_index > source_location.deck_index:
+            adjusted_destination -= 1
+
+        _insert_card_into_deck(document["decks"][adjusted_destination], moved_item, None)
+        updated_bytes = _encode_document(document, source_location.file_path, newline)
         return _commit_writes(
-            expected_bytes={src_loc.file_path: src_snap.content},
-            new_contents={src_loc.file_path: _encode_doc(doc, src_loc.file_path, newline)},
+            expected_bytes={source_location.file_path: source_snapshot.content},
+            new_contents={source_location.file_path: updated_bytes},
             deck_index=deck_index,
             card_index=card_index,
             label=f"move '{card.title}'",
         )
 
-    src_text = src_snap.content.decode("utf-8")
-    dst_text = dst_snap.content.decode("utf-8")
-    src_doc = tomlkit.parse(src_text)
-    dst_doc = tomlkit.parse(dst_text)
-    moved_item, _ = _remove_card(src_doc, src_loc.deck_index, src_loc.card_index, remove_empty)
-    _insert_card(dst_doc["decks"][dst_loc.deck_index], moved_item, None)
+    source_text = source_snapshot.content.decode("utf-8")
+    destination_text = destination_snapshot.content.decode("utf-8")
+    source_document = tomlkit.parse(source_text)
+    destination_document = tomlkit.parse(destination_text)
+
+    moved_item, _ = _remove_card_from_document(
+        source_document,
+        source_location.deck_index,
+        source_location.card_index,
+        remove_empty,
+    )
+    _insert_card_into_deck(
+        destination_document["decks"][destination_location.deck_index],
+        moved_item,
+        None,
+    )
+
+    destination_bytes = _encode_document(
+        destination_document,
+        destination_location.file_path,
+        _detect_newline(destination_text),
+    )
+    source_bytes = _encode_document(
+        source_document,
+        source_location.file_path,
+        _detect_newline(source_text),
+    )
 
     return _commit_writes(
         expected_bytes={
-            dst_loc.file_path: dst_snap.content,
-            src_loc.file_path: src_snap.content,
+            destination_location.file_path: destination_snapshot.content,
+            source_location.file_path: source_snapshot.content,
         },
         new_contents={
-            dst_loc.file_path: _encode_doc(dst_doc, dst_loc.file_path, _newline_for(dst_text)),
-            src_loc.file_path: _encode_doc(src_doc, src_loc.file_path, _newline_for(src_text)),
+            destination_location.file_path: destination_bytes,
+            source_location.file_path: source_bytes,
         },
         deck_index=deck_index,
         card_index=card_index,
@@ -560,36 +1218,63 @@ def archive_card(
     deck_index: int,
     card_index: int,
 ) -> UndoEntry:
-    """Archive one card immediately and remove it from its source deck."""
+    """Archive one card to ``archive.toml`` and remove it from its deck.
+
+    Parameters
+    ----------
+    config_file : Path
+        Active configuration file path locating sibling ``archive.toml``.
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    deck_index : int
+        Global zero-based index of the card's deck.
+    card_index : int
+        Zero-based index of the card to archive.
+
+    Returns
+    -------
+    UndoEntry
+        Undo record reversing both the archive write and deck edit.
+
+    Raises
+    ------
+    StorageError
+        If the card is the last card in the only remaining deck.
+    ExternalModificationError
+        If the source TOML file changed on disk since ``sources`` was loaded.
+    """
     import tomlkit
 
-    src_loc = sources.card_locations[deck_index][card_index]
-    src_snap = sources.snapshots[src_loc.file_path]
-    _verify_snapshot(src_snap)
+    source_location = sources.card_locations[deck_index][card_index]
+    source_snapshot = sources.snapshots[source_location.file_path]
+    _verify_snapshot(source_snapshot)
 
     archive_file = archive_path_for(config_file)
-    archive_raw, entries = _read_archive_raw(archive_file)
+    archive_bytes, entries = _read_archive_raw(archive_file)
     card = sources.decks[deck_index].cards[card_index]
 
-    src_text = src_snap.content.decode("utf-8")
-    src_doc = tomlkit.parse(src_text)
-    removed_card, removed_deck = _remove_card(
-        src_doc,
-        src_loc.deck_index,
-        src_loc.card_index,
+    source_text = source_snapshot.content.decode("utf-8")
+    source_document = tomlkit.parse(source_text)
+    removed_card, removed_deck = _remove_card_from_document(
+        source_document,
+        source_location.deck_index,
+        source_location.card_index,
         remove_empty_deck=len(sources.decks) > 1,
     )
+
     card_raw = tomlkit.dumps({"cards": [removed_card]})
-    deck_raw = tomlkit.dumps({"decks": [removed_deck]}) if removed_deck is not None else None
+    deck_raw = (
+        tomlkit.dumps({"decks": [removed_deck]}) if removed_deck is not None else None
+    )
 
     entries.append(
         ArchivedCard(
             id=uuid4().hex[:12],
-            deck_name=src_loc.deck_name,
-            deck_file=src_loc.file_path,
-            deck_index_in_file=src_loc.deck_index,
+            deck_name=source_location.deck_name,
+            deck_file=source_location.file_path,
+            deck_index_in_file=source_location.deck_index,
             deck_raw=deck_raw,
-            card_index=src_loc.card_index,
+            card_index=source_location.card_index,
             card_raw=card_raw,
             title=card.title,
             key=card.key,
@@ -597,14 +1282,20 @@ def archive_card(
             archived_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
     )
+
+    updated_source = _encode_document(
+        source_document,
+        source_location.file_path,
+        _detect_newline(source_text),
+    )
     return _commit_writes(
         expected_bytes={
-            archive_file: archive_raw,
-            src_loc.file_path: src_snap.content,
+            archive_file: archive_bytes,
+            source_location.file_path: source_snapshot.content,
         },
         new_contents={
             archive_file: _serialize_archive(entries),
-            src_loc.file_path: _encode_doc(src_doc, src_loc.file_path, _newline_for(src_text)),
+            source_location.file_path: updated_source,
         },
         deck_index=deck_index,
         card_index=card_index,
@@ -618,14 +1309,45 @@ def restore_archived_card(
     archived: ArchivedCard,
     current_deck_index: int,
     current_card_index: int,
-) -> tuple[UndoEntry, int, int]:
-    """Restore one archived card to its original deck and position."""
+) -> RestoreResult:
+    """Restore one archived card to its original deck, file, and position.
+
+    If the card's original deck still exists, the card is reinserted at its
+    saved index. If archiving had removed the deck's final card, the full deck
+    (including custom fields and comments) is recreated in its original file.
+
+    Parameters
+    ----------
+    config_file : Path
+        Active configuration file path locating sibling ``archive.toml``.
+    sources : LoadedSources
+        Scanned deck tree and file snapshots.
+    archived : ArchivedCard
+        Selected archive record to restore.
+    current_deck_index : int
+        Active overlay deck index saved in the returned undo record.
+    current_card_index : int
+        Active overlay card index saved in the returned undo record.
+
+    Returns
+    -------
+    RestoreResult
+        Named tuple ``(undo, deck_index, card_index)``. ``deck_index`` is
+        ``None`` when the owning deck had to be recreated on disk.
+
+    Raises
+    ------
+    StorageError
+        If the archive entry no longer exists or its original TOML file is missing.
+    ExternalModificationError
+        If the target deck file changed externally before writing.
+    """
     import tomlkit
 
     archive_file = archive_path_for(config_file)
-    archive_raw, entries = _read_archive_raw(archive_file)
-    remaining = [entry for entry in entries if entry.id != archived.id]
-    if len(remaining) == len(entries):
+    archive_bytes, entries = _read_archive_raw(archive_file)
+    remaining_entries = [entry for entry in entries if entry.id != archived.id]
+    if len(remaining_entries) == len(entries):
         raise StorageError("Archived card is no longer present")
 
     target_file = archived.deck_file.resolve()
@@ -638,24 +1360,27 @@ def restore_archived_card(
         else target_file.read_bytes()
     )
     _verify_file_bytes(target_file, expected_target)
-    target_text = expected_target.decode("utf-8")
-    doc = tomlkit.parse(target_text)
 
-    live_deck_idx = next(
+    target_text = expected_target.decode("utf-8")
+    document = tomlkit.parse(target_text)
+
+    live_deck_index = next(
         (
-            idx
-            for idx, loc in enumerate(sources.deck_locations)
-            if loc.file_path == target_file and loc.deck_name == archived.deck_name
+            index
+            for index, location in enumerate(sources.deck_locations)
+            if location.file_path == target_file
+            and location.deck_name == archived.deck_name
         ),
         None,
     )
-    if live_deck_idx is not None:
-        loc = sources.deck_locations[live_deck_idx]
-        target_pos = min(archived.card_index, len(sources.decks[live_deck_idx].cards))
+
+    if live_deck_index is not None:
+        location = sources.deck_locations[live_deck_index]
+        target_position = min(archived.card_index, len(sources.decks[live_deck_index].cards))
         card_item = tomlkit.parse(archived.card_raw)["cards"][0]
-        _insert_card(doc["decks"][loc.deck_index], card_item, target_pos)
-        restored_deck_idx = live_deck_idx
-        restored_card_idx = target_pos
+        _insert_card_into_deck(document["decks"][location.deck_index], card_item, target_position)
+        restored_deck_index: int | None = live_deck_index
+        restored_card_index = target_position
     else:
         if archived.deck_raw is not None:
             deck_item = tomlkit.parse(archived.deck_raw)["decks"][0]
@@ -664,33 +1389,52 @@ def restore_archived_card(
             deck_item["name"] = archived.deck_name
             deck_item["cards"] = tomlkit.aot()
             deck_item["cards"].append(tomlkit.parse(archived.card_raw)["cards"][0])
-        _insert_deck(doc, deck_item, archived.deck_index_in_file)
-        restored_deck_idx = -1
-        restored_card_idx = 0
+        _insert_deck_into_document(document, deck_item, archived.deck_index_in_file)
+        restored_deck_index = None
+        restored_card_index = 0
 
+    updated_target = _encode_document(document, target_file, _detect_newline(target_text))
     undo = _commit_writes(
         expected_bytes={
             target_file: expected_target,
-            archive_file: archive_raw,
+            archive_file: archive_bytes,
         },
         new_contents={
-            target_file: _encode_doc(doc, target_file, _newline_for(target_text)),
-            archive_file: _serialize_archive(remaining),
+            target_file: updated_target,
+            archive_file: _serialize_archive(remaining_entries),
         },
         deck_index=current_deck_index,
         card_index=current_card_index,
         label=f"restore '{archived.title}'",
     )
-    return undo, restored_deck_idx, restored_card_idx
+
+    return RestoreResult(undo, restored_deck_index, restored_card_index)
 
 
 def apply_undo(entry: UndoEntry) -> None:
-    """Restore every file touched by ``entry`` if none changed externally."""
+    """Restore every file touched by ``entry`` if none changed externally.
+
+    Parameters
+    ----------
+    entry : UndoEntry
+        Undo record returned by an earlier storage mutation.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ExternalModificationError
+        If any file touched by ``entry`` was edited after the operation.
+    """
     current_files: dict[Path, bytes | None] = {}
     for path, expected_hash in entry.after_hashes.items():
-        actual = _read_optional_file(path)
-        if _digest_optional(actual) != expected_hash:
-            raise ExternalModificationError(f"Cannot undo: {path.name} changed externally")
-        current_files[path] = actual
+        actual_bytes = _read_optional_file(path)
+        if _digest_optional(actual_bytes) != expected_hash:
+            raise ExternalModificationError(
+                f"Cannot undo: {path.name} changed externally"
+            )
+        current_files[path] = actual_bytes
 
     _write_with_rollback(entry.before_files, current_files)
